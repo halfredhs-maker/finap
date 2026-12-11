@@ -19,9 +19,10 @@
     };
   }
 
+  const nowInit = new Date();
   const ui = {
     route: 'welcome',
-    selectedMonth: { year: 2026, month: 12 },
+    selectedMonth: { year: nowInit.getFullYear(), month: nowInit.getMonth() + 1 },
     // Transactions filters
     txSearch: '',
     txTab: 'ALL', // ALL | INCOME | EXPENSE
@@ -89,14 +90,20 @@
         };
       } else {
         const firstExp = store.categories.find((c) => c.type === 'EXPENSE' || c.type === 'BOTH');
+        const today = new Date();
+        const isCurrentMonth =
+          ui.selectedMonth.year === today.getFullYear() &&
+          ui.selectedMonth.month === today.getMonth() + 1;
+        const defaultDay = isCurrentMonth ? today.getDate() : 1;
         ui.txForm = {
           type: 'EXPENSE',
           isPending: false,
           amountText: '',
-          categoryId: firstExp ? firstExp.id : store.categories[0]?.id || 1,
+          categoryId: firstExp ? firstExp.id : store.categories[0]?.id || 0,
           note: '',
-          dateIso: `${ui.selectedMonth.year}-${String(ui.selectedMonth.month).padStart(2, '0')}-10`,
+          dateIso: `${ui.selectedMonth.year}-${String(ui.selectedMonth.month).padStart(2, '0')}-${String(defaultDay).padStart(2, '0')}`,
           isRecurring: false,
+          saving: false,
           error: ''
         };
       }
@@ -139,20 +146,41 @@
     }
   }
 
+  async function getActiveUserId() {
+    if (store?.user?.id) return store.user.id;
+    const session = await SB.getSession();
+    if (session?.user?.id) {
+      store.user.id = session.user.id;
+      return session.user.id;
+    }
+    showToast('Sessão expirada. Faça login novamente.');
+    navigate('login');
+    return null;
+  }
+
   async function hydrateUserFromSession(session) {
     const user = session?.user;
     if (!user) return;
-    const profile = await SB.fetchProfile(user.id);
+    const workspace = await SB.loadUserWorkspace(user.id);
+    const profile = workspace.profile;
     const metaName = user.user_metadata?.name || user.user_metadata?.full_name || '';
     const fallbackName = (user.email || '').split('@')[0] || 'Usuário';
+
     store.user.id = user.id;
     store.user.email = profile?.email || user.email || store.user.email;
     store.user.name = profile?.name || metaName || fallbackName;
-    if (profile?.photo_url) {
-      store.user.photoDataUrl = profile.photo_url;
-    }
+    store.user.photoPath = profile?.photo_url || null;
+    store.user.photoDataUrl = workspace.avatarDisplayUrl || null;
     store.user.isLoggedIn = true;
+
+    store.categories = workspace.categories;
+    store.transactions = workspace.transactions;
+    store.limits = workspace.limits;
     D.saveStore(store);
+
+    if (workspace.error) {
+      showToast(`Aviso ao sincronizar: ${workspace.error}`);
+    }
   }
 
   // --- Shared UI Snippets ---
@@ -455,7 +483,7 @@
             </button>
           </div>
           <div class="header-divider"></div>
-          ${monthSelectorHtml(ui.selectedMonth.year !== 2026)}
+          ${monthSelectorHtml(ui.selectedMonth.year !== new Date().getFullYear())}
           <div style="text-align:center;margin:14px 0 18px">
             <div style="font-size:13px;color:rgba(255,255,255,0.82)">Saldo do mês</div>
             <div class="display-font" style="font-size:34px;font-weight:800;letter-spacing:-0.6px;margin-top:2px">
@@ -680,8 +708,8 @@
 
         ${f.error ? `<div class="error-banner">${esc(f.error)}</div>` : ''}
 
-        <button class="btn-yellow" type="submit">
-          ${isEdit ? 'Salvar alterações' : (f.type === 'EXPENSE' ? 'Adicionar despesa' : 'Adicionar receita')}
+        <button class="btn-yellow" id="txf-submit-btn" type="submit" ${f.saving ? 'disabled' : ''}>
+          ${f.saving ? 'Salvando...' : (isEdit ? 'Salvar alterações' : (f.type === 'EXPENSE' ? 'Adicionar despesa' : 'Adicionar receita'))}
         </button>
 
         ${isEdit ? `
@@ -965,11 +993,11 @@
         </div>
 
         <div class="card" style="display:flex;flex-direction:column;gap:10px">
-          <div style="font-weight:700;font-size:14px">Dados de exemplo</div>
+          <div style="font-weight:700;font-size:14px">Sincronização na nuvem</div>
           <div class="text-sec" style="font-size:12px;line-height:1.45">
-            Esta proposta usa os dados do protótipo Care Finances. Você pode apagar e adicionar transações livremente — e restaurar o exemplo quando quiser.
+            Seu perfil, categorias, transações e limites são salvos automaticamente no Supabase.
           </div>
-          <button class="btn-outline" id="restore-sample-btn">↻ Restaurar dados de exemplo</button>
+          <button class="btn-outline" id="sync-cloud-btn">↻ Sincronizar agora</button>
         </div>
 
         <button class="btn-outline-red" id="signout-btn">Sair</button>
@@ -1682,7 +1710,17 @@
             </div>
           `);
           document.getElementById('m-cancel').addEventListener('click', closeModal);
-          document.getElementById('m-del').addEventListener('click', () => {
+          document.getElementById('m-del').addEventListener('click', async () => {
+            const btn = document.getElementById('m-del');
+            btn.disabled = true;
+            btn.textContent = 'Excluindo...';
+            const { error } = await SB.deleteTransaction(ui.editTxId);
+            if (error) {
+              btn.disabled = false;
+              btn.textContent = 'Excluir';
+              showToast(error);
+              return;
+            }
             store.transactions = store.transactions.filter((t) => t.id !== ui.editTxId);
             D.saveStore(store);
             closeModal();
@@ -1692,8 +1730,9 @@
         });
       }
 
-      txForm.addEventListener('submit', (e) => {
+      txForm.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (ui.txForm.saving) return;
         syncTxInputs();
         const cents = D.parseBrlToCents(ui.txForm.amountText);
         if (!cents || cents <= 0) {
@@ -1701,12 +1740,22 @@
           render();
           return;
         }
+        if (!ui.txForm.categoryId) {
+          ui.txForm.error = 'Selecione uma categoria válida.';
+          render();
+          return;
+        }
+        const userId = await getActiveUserId();
+        if (!userId) return;
+
         const [y, m, d] = ui.txForm.dateIso.split('-').map(Number);
-        if (ui.editTxId) {
-          const idx = store.transactions.findIndex((t) => t.id === ui.editTxId);
-          if (idx >= 0) {
-            store.transactions[idx] = {
-              id: ui.editTxId,
+        ui.txForm.saving = true;
+        ui.txForm.error = '';
+        render();
+
+        try {
+          if (ui.editTxId) {
+            const { data: updated, error } = await SB.updateTransaction(ui.editTxId, {
               type: ui.txForm.type,
               amountCents: cents,
               categoryId: ui.txForm.categoryId,
@@ -1714,41 +1763,60 @@
               year: y, month: m, day: d,
               isPending: ui.txForm.isPending,
               isRecurring: ui.txForm.isRecurring
-            };
-          }
-          showToast('Transação atualizada.');
-        } else {
-          store.transactions.push({
-            id: store.nextTransactionId++,
-            type: ui.txForm.type,
-            amountCents: cents,
-            categoryId: ui.txForm.categoryId,
-            note: ui.txForm.note.trim(),
-            year: y, month: m, day: d,
-            isPending: ui.txForm.isPending,
-            isRecurring: ui.txForm.isRecurring
-          });
-          if (ui.txForm.isRecurring) {
-            for (let off = 1; off <= 2; off++) {
-              const nxt = D.shiftMonth({ year: y, month: m }, off);
-              const maxDay = new Date(nxt.year, nxt.month, 0).getDate();
-              store.transactions.push({
-                id: store.nextTransactionId++,
-                type: ui.txForm.type,
-                amountCents: cents,
-                categoryId: ui.txForm.categoryId,
-                note: ui.txForm.note.trim(),
-                year: nxt.year, month: nxt.month, day: Math.min(d, maxDay),
-                isPending: true,
-                isRecurring: true
-              });
+            });
+            if (error) {
+              ui.txForm.saving = false;
+              ui.txForm.error = error;
+              render();
+              return;
             }
+            const idx = store.transactions.findIndex((t) => t.id === ui.editTxId);
+            if (idx >= 0) store.transactions[idx] = updated;
+            else store.transactions.unshift(updated);
+            showToast('Transação atualizada.');
+          } else {
+            const items = [{
+              type: ui.txForm.type,
+              amountCents: cents,
+              categoryId: ui.txForm.categoryId,
+              note: ui.txForm.note.trim(),
+              year: y, month: m, day: d,
+              isPending: ui.txForm.isPending,
+              isRecurring: ui.txForm.isRecurring
+            }];
+            if (ui.txForm.isRecurring) {
+              for (let off = 1; off <= 2; off++) {
+                const nxt = D.shiftMonth({ year: y, month: m }, off);
+                const maxDay = new Date(nxt.year, nxt.month, 0).getDate();
+                items.push({
+                  type: ui.txForm.type,
+                  amountCents: cents,
+                  categoryId: ui.txForm.categoryId,
+                  note: ui.txForm.note.trim(),
+                  year: nxt.year, month: nxt.month, day: Math.min(d, maxDay),
+                  isPending: true,
+                  isRecurring: true
+                });
+              }
+            }
+            const { data: inserted, error } = await SB.createTransactions(userId, items);
+            if (error) {
+              ui.txForm.saving = false;
+              ui.txForm.error = error;
+              render();
+              return;
+            }
+            store.transactions.unshift(...inserted);
+            showToast(ui.txForm.type === 'EXPENSE' ? 'Despesa adicionada.' : 'Receita adicionada.');
           }
-          showToast(ui.txForm.type === 'EXPENSE' ? 'Despesa adicionada.' : 'Receita adicionada.');
+          ui.selectedMonth = { year: y, month: m };
+          D.saveStore(store);
+          navigate('home');
+        } catch (ex) {
+          ui.txForm.saving = false;
+          ui.txForm.error = ex.message || 'Erro ao salvar transação.';
+          render();
         }
-        ui.selectedMonth = { year: y, month: m };
-        D.saveStore(store);
-        navigate('home');
       });
     }
 
@@ -1768,17 +1836,21 @@
       });
     });
 
-    // Limits
+    // Limits (Supabase expense_limits)
     const limForm = document.getElementById('new-limit-form');
     if (limForm) {
-      limForm.addEventListener('submit', (e) => {
+      limForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         const catId = Number(document.getElementById('lim-cat').value);
         const cents = D.parseBrlToCents(document.getElementById('lim-val').value);
         if (!cents || cents <= 0) { showToast('Informe um limite maior que R$ 0,00.'); return; }
+        const userId = await getActiveUserId();
+        if (!userId) return;
+        const { data: saved, error } = await SB.upsertLimit(userId, catId, cents);
+        if (error) { showToast(error); return; }
         const idx = store.limits.findIndex((l) => l.categoryId === catId);
-        if (idx >= 0) store.limits[idx].limitCents = cents;
-        else store.limits.push({ categoryId: catId, limitCents: cents });
+        if (idx >= 0) store.limits[idx] = saved;
+        else store.limits.push(saved);
         D.saveStore(store);
         showToast('Limite salvo com sucesso.');
         render();
@@ -1798,10 +1870,23 @@
           </div>
         `);
         document.getElementById('m-cancel').addEventListener('click', closeModal);
-        document.getElementById('m-save').addEventListener('click', () => {
+        document.getElementById('m-save').addEventListener('click', async () => {
           const cents = D.parseBrlToCents(document.getElementById('m-lim-val').value);
           if (!cents || cents <= 0) return;
-          lim.limitCents = cents;
+          const userId = await getActiveUserId();
+          if (!userId) return;
+          const saveBtn = document.getElementById('m-save');
+          saveBtn.disabled = true;
+          saveBtn.textContent = 'Salvando...';
+          const { data: saved, error } = await SB.upsertLimit(userId, catId, cents);
+          if (error) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = 'Salvar';
+            showToast(error);
+            return;
+          }
+          const idx = store.limits.findIndex((l) => l.categoryId === catId);
+          if (idx >= 0) store.limits[idx] = saved;
           D.saveStore(store);
           closeModal();
           showToast('Limite atualizado.');
@@ -1810,8 +1895,10 @@
       });
     });
     document.querySelectorAll('[data-del-limit]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const catId = Number(btn.dataset.delLimit);
+        const { error } = await SB.deleteLimitByCategory(catId);
+        if (error) { showToast(error); return; }
         store.limits = store.limits.filter((l) => l.categoryId !== catId);
         D.saveStore(store);
         showToast('Limite removido.');
@@ -1820,33 +1907,33 @@
     });
 
     // Profile actions
-    const restoreBtn = document.getElementById('restore-sample-btn');
-    if (restoreBtn) {
-      restoreBtn.addEventListener('click', () => {
-        openModal(`
-          <h3>Restaurar dados de exemplo?</h3>
-          <p class="text-sec" style="font-size:13px;margin:0">Todas as transações, limites, categorias e perfil voltarão aos dados iniciais do protótipo.</p>
-          <div class="grid-2">
-            <button class="btn-outline" id="m-cancel">Cancelar</button>
-            <button class="btn-royal" id="m-restore">Restaurar</button>
-          </div>
-        `);
-        document.getElementById('m-cancel').addEventListener('click', closeModal);
-        document.getElementById('m-restore').addEventListener('click', async () => {
-          store = await D.buildDefaultStore(true);
-          D.saveStore(store);
-          ui.selectedMonth = { year: 2026, month: 12 };
-          closeModal();
-          showToast('Dados de exemplo restaurados.');
-          render();
-        });
+    const syncCloudBtn = document.getElementById('sync-cloud-btn');
+    if (syncCloudBtn) {
+      syncCloudBtn.addEventListener('click', async () => {
+        syncCloudBtn.disabled = true;
+        syncCloudBtn.textContent = 'Sincronizando...';
+        const session = await SB.getSession();
+        if (!session) {
+          showToast('Sessão expirada. Faça login novamente.');
+          navigate('login');
+          return;
+        }
+        await hydrateUserFromSession(session);
+        showToast('Dados sincronizados com o Supabase.');
+        render();
       });
     }
     const signoutBtn = document.getElementById('signout-btn');
     if (signoutBtn) {
       signoutBtn.addEventListener('click', async () => {
         await SB.signOut();
+        store.user.id = null;
         store.user.isLoggedIn = false;
+        store.user.photoPath = null;
+        store.user.photoDataUrl = null;
+        store.categories = [];
+        store.transactions = [];
+        store.limits = [];
         D.saveStore(store);
         navigate('welcome');
       });
@@ -1887,7 +1974,7 @@
       document.querySelectorAll('[data-newcat-icon]').forEach((b) => b.addEventListener('click', () => { syncNewCat(); ui.catForm.iconKey = b.dataset.newcatIcon; render(); }));
       document.querySelectorAll('[data-newcat-color]').forEach((b) => b.addEventListener('click', () => { syncNewCat(); ui.catForm.color = b.dataset.newcatColor; render(); }));
       document.getElementById('newcat-custom-color').addEventListener('input', (e) => { syncNewCat(); ui.catForm.color = e.target.value; render(); });
-      newCatForm.addEventListener('submit', (e) => {
+      newCatForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         const name = document.getElementById('newcat-name').value.trim();
         if (!name) {
@@ -1902,7 +1989,24 @@
           render();
           return;
         }
-        store.categories.push({ id: store.nextCategoryId++, name, type: ui.catForm.type, iconKey: ui.catForm.iconKey, color: ui.catForm.color });
+        const userId = await getActiveUserId();
+        if (!userId) return;
+
+        const maxSort = store.categories.reduce((m, c) => Math.max(m, Number(c.sortOrder || 0)), 0);
+        const { data: created, error } = await SB.createCategory(userId, {
+          name,
+          type: ui.catForm.type,
+          iconKey: ui.catForm.iconKey,
+          color: ui.catForm.color,
+          sortOrder: maxSort + 1
+        });
+        if (error) {
+          ui.catForm.name = name;
+          ui.catFormError = error;
+          render();
+          return;
+        }
+        store.categories.push(created);
         D.saveStore(store);
         ui.catForm = { name: '', type: 'EXPENSE', iconKey: 'restaurant', color: '#E55353' };
         ui.catFormError = '';
@@ -1911,10 +2015,12 @@
       });
     }
     document.querySelectorAll('[data-del-cat]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const id = Number(btn.dataset.delCat);
         const inUse = store.transactions.filter((t) => t.categoryId === id).length;
         if (inUse > 0) { showToast(`Categoria em uso por ${inUse} lançamento(s).`); return; }
+        const { error } = await SB.deleteCategory(id);
+        if (error) { showToast(error); return; }
         store.categories = store.categories.filter((c) => c.id !== id);
         store.limits = store.limits.filter((l) => l.categoryId !== id);
         D.saveStore(store);
@@ -1925,29 +2031,42 @@
     document.querySelectorAll('[data-edit-cat]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const cat = store.categories.find((c) => c.id === Number(btn.dataset.editCat));
-        const draft = { ...cat };
+        const draft = { ...cat, error: '' };
         const paintEditModal = () => {
           openModal(`
             <h3>Editar categoria</h3>
             ${catFormHtml('editcat', draft)}
+            ${draft.error ? `<div class="error-banner">${esc(draft.error)}</div>` : ''}
             <div class="grid-2" style="margin-top:6px">
               <button type="button" class="btn-outline" id="m-cancel">Cancelar</button>
               <button type="button" class="btn-yellow" id="m-save">Salvar</button>
             </div>
           `);
           const syncDraft = () => { draft.name = document.getElementById('editcat-name').value; };
-          document.querySelectorAll('[data-editcat-type]').forEach((b) => b.addEventListener('click', () => { syncDraft(); draft.type = b.dataset.editcatType; paintEditModal(); }));
+          document.querySelectorAll('[data-editcat-type]').forEach((b) => b.addEventListener('click', () => { syncDraft(); draft.type = b.dataset.editcatType; draft.error = ''; paintEditModal(); }));
           document.querySelectorAll('[data-editcat-icon]').forEach((b) => b.addEventListener('click', () => { syncDraft(); draft.iconKey = b.dataset.editcatIcon; paintEditModal(); }));
           document.querySelectorAll('[data-editcat-color]').forEach((b) => b.addEventListener('click', () => { syncDraft(); draft.color = b.dataset.editcatColor; paintEditModal(); }));
           document.getElementById('editcat-custom-color').addEventListener('input', (e) => { syncDraft(); draft.color = e.target.value; paintEditModal(); });
           document.getElementById('m-cancel').addEventListener('click', closeModal);
-          document.getElementById('m-save').addEventListener('click', () => {
+          document.getElementById('m-save').addEventListener('click', async () => {
             syncDraft();
-            if (!draft.name.trim()) return;
-            cat.name = draft.name.trim();
-            cat.type = draft.type;
-            cat.iconKey = draft.iconKey;
-            cat.color = draft.color;
+            const trimmed = draft.name.trim();
+            if (!trimmed) { draft.error = 'Informe o nome da categoria.'; paintEditModal(); return; }
+            const saveBtn = document.getElementById('m-save');
+            saveBtn.disabled = true;
+            saveBtn.textContent = 'Salvando...';
+            const { data: updated, error } = await SB.updateCategory(cat.id, {
+              name: trimmed,
+              type: draft.type,
+              iconKey: draft.iconKey,
+              color: draft.color
+            });
+            if (error) {
+              draft.error = error;
+              paintEditModal();
+              return;
+            }
+            Object.assign(cat, updated);
             D.saveStore(store);
             closeModal();
             showToast('Categoria atualizada.');
@@ -1958,7 +2077,7 @@
       });
     });
 
-    // Edit Profile (photo resize via Canvas, identity, hashed password)
+    // Edit Profile (photo upload to Supabase Storage avatars bucket, identity, password)
     const photoInput = document.getElementById('profile-photo-input');
     if (photoInput) {
       photoInput.addEventListener('change', (e) => {
@@ -1967,17 +2086,26 @@
         const reader = new FileReader();
         reader.onload = () => {
           const img = new Image();
-          img.onload = () => {
-            const maxDim = 256;
+          img.onload = async () => {
+            const userId = await getActiveUserId();
+            if (!userId) return;
+            const maxDim = 512;
             const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
             const canvas = document.createElement('canvas');
             canvas.width = Math.max(1, Math.round(img.width * scale));
             canvas.height = Math.max(1, Math.round(img.height * scale));
             canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-            store.user.photoDataUrl = canvas.toDataURL('image/jpeg', 0.85);
-            D.saveStore(store);
-            showToast('Foto do perfil atualizada.');
-            render();
+            canvas.toBlob(async (blob) => {
+              if (!blob) { showToast('Erro ao processar imagem.'); return; }
+              showToast('Enviando foto...');
+              const { photoPath, displayUrl, error } = await SB.uploadAvatar(userId, blob);
+              if (error) { showToast(error); return; }
+              store.user.photoPath = photoPath;
+              store.user.photoDataUrl = displayUrl || canvas.toDataURL('image/jpeg', 0.85);
+              D.saveStore(store);
+              showToast('Foto do perfil atualizada.');
+              render();
+            }, 'image/jpeg', 0.85);
           };
           img.src = reader.result;
         };
@@ -1996,7 +2124,12 @@
           </div>
         `);
         document.getElementById('m-cancel').addEventListener('click', closeModal);
-        document.getElementById('m-rem').addEventListener('click', () => {
+        document.getElementById('m-rem').addEventListener('click', async () => {
+          const userId = await getActiveUserId();
+          if (!userId) return;
+          const { error } = await SB.removeAvatar(userId, store.user.photoPath);
+          if (error) { showToast(error); return; }
+          store.user.photoPath = null;
           store.user.photoDataUrl = null;
           D.saveStore(store);
           closeModal();

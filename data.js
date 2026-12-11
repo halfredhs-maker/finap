@@ -145,8 +145,13 @@ window.CareData = (() => {
     return `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y}`;
   }
 
+  function todayMidnight() {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  }
+
   function formatRelativeDate(y, m, d) {
-    const ref = new Date(2026, 11, 10);
+    const ref = todayMidnight();
     const cur = new Date(y, m - 1, d);
     const diff = Math.round((ref - cur) / 86400000);
     if (diff === 0) return 'Hoje';
@@ -155,7 +160,7 @@ window.CareData = (() => {
   }
 
   function formatGroupHeader(y, m, d) {
-    const ref = new Date(2026, 11, 10);
+    const ref = todayMidnight();
     const cur = new Date(y, m - 1, d);
     const diff = Math.round((ref - cur) / 86400000);
     if (diff === 0) return 'HOJE';
@@ -328,15 +333,45 @@ window.CareData = (() => {
     };
   }
 
+  function buildEmptyStore() {
+    return {
+      user: {
+        id: null,
+        name: '',
+        email: '',
+        photoPath: null,
+        photoDataUrl: null,
+        isLoggedIn: false
+      },
+      categories: [],
+      transactions: [],
+      limits: []
+    };
+  }
+
   async function loadStore() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.user && Array.isArray(parsed.categories)) return parsed;
+        if (parsed && parsed.user && Array.isArray(parsed.categories)) {
+          return {
+            user: {
+              id: parsed.user.id || null,
+              name: parsed.user.name || '',
+              email: parsed.user.email || '',
+              photoPath: parsed.user.photoPath || null,
+              photoDataUrl: parsed.user.photoDataUrl || null,
+              isLoggedIn: Boolean(parsed.user.isLoggedIn)
+            },
+            categories: Array.isArray(parsed.categories) ? parsed.categories : [],
+            transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+            limits: Array.isArray(parsed.limits) ? parsed.limits : []
+          };
+        }
       }
     } catch (_) {}
-    const fresh = await buildDefaultStore(false);
+    const fresh = buildEmptyStore();
     saveStore(fresh);
     return fresh;
   }
