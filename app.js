@@ -1,0 +1,1841 @@
+// Care Finances Web/PWA — Full SPA Application (All 12 Screens + PWA Install)
+(() => {
+  const D = window.CareData;
+  const esc = D.esc;
+
+  let store = null;
+  let deferredInstallPrompt = null;
+
+  const ui = {
+    route: 'welcome',
+    selectedMonth: { year: 2026, month: 12 },
+    // Transactions filters
+    txSearch: '',
+    txTab: 'ALL', // ALL | INCOME | EXPENSE
+    txOnlyPending: false,
+    // Add/Edit Transaction form state
+    editTxId: null,
+    txForm: null,
+    // Reports interactive state
+    reportBarIndex: null,
+    reportDonutCatId: null,
+    // Categories form state
+    catForm: { name: '', type: 'EXPENSE', iconKey: 'restaurant', color: '#E55353' },
+    // Recovery state (code stored ONLY as salted SHA-256 hash)
+    recovery: {
+      step: 1,
+      email: '',
+      codeHash: null,
+      simulatedCode: null,
+      expiresAt: 0,
+      lastSentAt: 0,
+      attemptsLeft: 5,
+      error: '',
+      info: ''
+    },
+    recoveryTimer: null
+  };
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    if (ui.route === 'install') render();
+  });
+
+  function showToast(msg) {
+    const el = document.getElementById('toast-container');
+    el.innerHTML = `<div class="toast">${esc(msg)}</div>`;
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => { el.innerHTML = ''; }, 2800);
+  }
+
+  function openModal(html) {
+    const root = document.getElementById('modal-root');
+    root.innerHTML = `<div class="modal-backdrop" data-close-modal="1"><div class="modal-card">${html}</div></div>`;
+    root.querySelector('.modal-backdrop').addEventListener('click', (e) => {
+      if (e.target.dataset.closeModal) closeModal();
+    });
+  }
+
+  function closeModal() {
+    document.getElementById('modal-root').innerHTML = '';
+  }
+
+  function navigate(route, opts = {}) {
+    if (ui.recoveryTimer) {
+      clearInterval(ui.recoveryTimer);
+      ui.recoveryTimer = null;
+    }
+    ui.route = route;
+    if (route === 'add_tx') {
+      ui.editTxId = opts.txId ?? null;
+      const existing = ui.editTxId ? store.transactions.find((t) => t.id === ui.editTxId) : null;
+      if (existing) {
+        ui.txForm = {
+          type: existing.type,
+          isPending: existing.isPending,
+          amountText: (existing.amountCents / 100).toFixed(2).replace('.', ','),
+          categoryId: existing.categoryId,
+          note: existing.note,
+          dateIso: `${existing.year}-${String(existing.month).padStart(2, '0')}-${String(existing.day).padStart(2, '0')}`,
+          isRecurring: existing.isRecurring,
+          error: ''
+        };
+      } else {
+        const firstExp = store.categories.find((c) => c.type === 'EXPENSE' || c.type === 'BOTH');
+        ui.txForm = {
+          type: 'EXPENSE',
+          isPending: false,
+          amountText: '',
+          categoryId: firstExp ? firstExp.id : store.categories[0]?.id || 1,
+          note: '',
+          dateIso: `${ui.selectedMonth.year}-${String(ui.selectedMonth.month).padStart(2, '0')}-10`,
+          isRecurring: false,
+          error: ''
+        };
+      }
+    }
+    if (route === 'recover' && opts.reset) {
+      ui.recovery = {
+        step: 1, email: '', codeHash: null, simulatedCode: null,
+        expiresAt: 0, lastSentAt: 0, attemptsLeft: 5, error: '', info: ''
+      };
+    }
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    render();
+    if (route === 'recover' && ui.recovery.step === 2) startRecoveryTick();
+  }
+
+  function startRecoveryTick() {
+    if (ui.recoveryTimer) clearInterval(ui.recoveryTimer);
+    ui.recoveryTimer = setInterval(() => {
+      if (ui.route === 'recover' && ui.recovery.step === 2) {
+        updateRecoveryTimersInDom();
+      } else {
+        clearInterval(ui.recoveryTimer);
+        ui.recoveryTimer = null;
+      }
+    }, 1000);
+  }
+
+  function updateRecoveryTimersInDom() {
+    const now = Date.now();
+    const validEl = document.getElementById('rec-valid-timer');
+    const resendBtn = document.getElementById('rec-resend-btn');
+    if (validEl) {
+      const rem = Math.max(0, Math.floor((ui.recovery.expiresAt - now) / 1000));
+      validEl.textContent = `Validade: ${String(Math.floor(rem / 60)).padStart(2, '0')}:${String(rem % 60).padStart(2, '0')}`;
+    }
+    if (resendBtn) {
+      const cool = Math.max(0, 60 - Math.floor((now - ui.recovery.lastSentAt) / 1000));
+      resendBtn.disabled = cool > 0;
+      resendBtn.textContent = cool > 0 ? `Reenviar em ${cool}s` : 'Reenviar código';
+    }
+  }
+
+  // --- Shared UI Snippets ---
+  function logoHtml(sizePx = 20) {
+    return `<span class="care-logo" style="font-size:${sizePx}px"><span class="word-care">care</span><span class="coin">$</span><span class="word-finances">finances</span></span>`;
+  }
+
+  function avatarHtml(sizePx = 38) {
+    const u = store.user;
+    if (u.photoDataUrl) {
+      return `<span class="avatar" style="width:${sizePx}px;height:${sizePx}px"><img src="${esc(u.photoDataUrl)}" alt="Foto de perfil"/></span>`;
+    }
+    return `<span class="avatar" style="width:${sizePx}px;height:${sizePx}px;font-size:${Math.round(sizePx * 0.36)}px">${esc(D.initialsFor(u.name))}</span>`;
+  }
+
+  function svgChevronRight() {
+    return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`;
+  }
+  function svgChevronLeft() {
+    return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>`;
+  }
+  function svgBack() {
+    return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>`;
+  }
+  function svgEye(open) {
+    return open
+      ? `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 20C5 20 1 12 1 12a21.8 21.8 0 0 1 5.06-6.94M9.9 4.24A10.94 10.94 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19M1 1l22 22"/></svg>`
+      : `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  }
+
+  function navSvg(id) {
+    if (id === 'home') return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>`;
+    if (id === 'transactions') return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1ZM8 7h8M8 11h8M8 15h5"/></svg>`;
+    if (id === 'reports') return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>`;
+    if (id === 'profile') return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`;
+    return `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`;
+  }
+
+  function catById(id) {
+    return store.categories.find((c) => c.id === id) || { id: 0, name: 'Sem categoria', iconKey: 'category', color: '#64748B' };
+  }
+
+  function txRowHtml(tx) {
+    const cat = catById(tx.categoryId);
+    const isInc = tx.type === 'INCOME';
+    const signed = isInc ? tx.amountCents : -tx.amountCents;
+    const color = isInc ? 'var(--green)' : 'var(--red)';
+    const opacity = tx.isPending ? 'opacity:0.72;' : '';
+    const dateStr = D.formatRelativeDate(tx.year, tx.month, tx.day);
+    const sub = tx.note ? `${tx.note} · ${dateStr}` : dateStr;
+    return `
+      <button class="tx-row" data-edit-tx="${tx.id}">
+        <span class="cat-badge" style="background:${esc(cat.color)}22;color:${esc(cat.color)}">
+          ${D.renderIconSvg(cat.iconKey, 20, cat.color)}
+        </span>
+        <span class="tx-main">
+          <span class="tx-title-line">
+            <span class="tx-cat-name">${esc(cat.name)}</span>
+            ${tx.isPending ? `<span class="pending-chip">Pendente</span>` : ''}
+          </span>
+          <div class="tx-sub">${esc(sub)}</div>
+        </span>
+        <span class="tx-amount" style="color:${color};${opacity}">${esc(D.formatBrl(signed, { showSign: isInc, dropZeroCents: true }))}</span>
+        <span class="text-muted">${svgChevronRight()}</span>
+      </button>
+    `;
+  }
+
+  function monthSelectorHtml(showYear = true) {
+    const label = showYear
+      ? `${D.MONTHS[ui.selectedMonth.month - 1]} ${ui.selectedMonth.year}`
+      : D.MONTHS[ui.selectedMonth.month - 1];
+    return `
+      <div class="month-selector">
+        <button class="icon-btn-light" data-month-delta="-1" aria-label="Mês anterior">${svgChevronLeft()}</button>
+        <span class="month-label">${esc(label)}</span>
+        <button class="icon-btn-light" data-month-delta="1" aria-label="Próximo mês">${svgChevronRight()}</button>
+      </div>
+    `;
+  }
+
+  // --- Screen 1: Welcome ---
+  function renderWelcome() {
+    return `
+      <div class="welcome-screen">
+        <div class="welcome-content">
+          ${logoHtml(36)}
+          <p style="font-size:16px;line-height:1.5;color:rgba(255,255,255,0.92);margin:8px 0 24px">
+            Seu dinheiro sob controle, de um jeito simples e sem complicação.
+          </p>
+          <button class="btn-yellow" data-nav="login">Entrar</button>
+          <button class="btn-outline-white" data-nav="signup">Criar conta</button>
+          <p style="font-size:12px;color:rgba(255,255,255,0.62);margin-top:24px">
+            Protótipo Care Finances · Web &amp; PWA · Controle mensal sem planilhas
+          </p>
+        </div>
+      </div>
+    `;
+  }
+
+  // --- Screen 2: Login ---
+  function renderLogin() {
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">${logoHtml(21)}</div>
+      </div>
+      <form class="auth-body" id="login-form">
+        <div>
+          <h2 style="font-size:24px">Entre na sua conta:</h2>
+          <p class="text-sec" style="margin:4px 0 0;font-size:14px">Que bom te ver de novo!</p>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="login-email">E-mail</label>
+          <input id="login-email" class="input-control" type="email" value="${esc(store.user.email)}" placeholder="voce@email.com" required />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="login-pass">Senha</label>
+          <div class="input-wrap">
+            <input id="login-pass" class="input-control with-right-btn" type="password" placeholder="Sua senha (padrão: 123456)" />
+            <button type="button" class="input-eye-btn" data-toggle-eye="login-pass" aria-label="Mostrar ou ocultar senha">${svgEye(false)}</button>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:11px;color:var(--text-muted)">Protótipo: senha padrão 123456</span>
+          <button type="button" style="color:var(--royal);font-weight:700;font-size:13px" data-nav="recover-reset">Esqueceu a senha?</button>
+        </div>
+        <div id="login-err"></div>
+        <button class="btn-yellow" type="submit">Entrar</button>
+        <div style="text-align:center;font-size:12px;color:var(--text-muted);margin:6px 0">OU</div>
+        <div class="social-row">
+          <button type="button" class="social-circle" style="color:#1877F2" data-social="Facebook" aria-label="Entrar com Facebook">f</button>
+          <button type="button" class="social-circle" style="color:#DB4437" data-social="Google" aria-label="Entrar com Google">G</button>
+        </div>
+        <div style="text-align:center;font-size:14px;color:var(--text-sec);margin-top:8px">
+          Novo por aqui? <button type="button" style="color:var(--royal);font-weight:700" data-nav="signup">Cadastrar-se</button>
+        </div>
+      </form>
+    `;
+  }
+
+  // --- Screen 3: Sign Up ---
+  function renderSignUp() {
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">${logoHtml(21)}</div>
+      </div>
+      <form class="auth-body" id="signup-form">
+        <div>
+          <h2 style="font-size:24px">Nossas boas-vindas!</h2>
+          <p class="text-sec" style="margin:4px 0 0;font-size:14px">Faça sua inscrição:</p>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="su-name">Nome</label>
+          <input id="su-name" class="input-control" type="text" placeholder="Seu nome" required />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="su-email">E-mail</label>
+          <input id="su-email" class="input-control" type="email" placeholder="voce@email.com" required />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="su-pass">Senha</label>
+          <div class="input-wrap">
+            <input id="su-pass" class="input-control with-right-btn" type="password" placeholder="Crie uma senha (mín. 6 caracteres)" required />
+            <button type="button" class="input-eye-btn" data-toggle-eye="su-pass" aria-label="Mostrar ou ocultar senha">${svgEye(false)}</button>
+          </div>
+        </div>
+        <p style="font-size:12px;color:var(--text-sec);margin:0">
+          Ao inscrever-se, você aceita nossos
+          <button type="button" style="color:var(--royal);font-weight:700" data-open-terms="1">Termos de Uso e Política de Privacidade</button>.
+        </p>
+        <div id="signup-err"></div>
+        <button class="btn-yellow" type="submit">Criar conta</button>
+        <div style="text-align:center;font-size:12px;color:var(--text-muted);margin:4px 0">OU</div>
+        <div class="social-row">
+          <button type="button" class="social-circle" style="color:#1877F2" data-social="Facebook" aria-label="Entrar com Facebook">f</button>
+          <button type="button" class="social-circle" style="color:#DB4437" data-social="Google" aria-label="Entrar com Google">G</button>
+        </div>
+        <div style="text-align:center;font-size:14px;color:var(--text-sec);margin-top:6px">
+          Já tem conta? <button type="button" style="color:var(--royal);font-weight:700" data-nav="login">Entrar</button>
+        </div>
+      </form>
+    `;
+  }
+
+  // --- Screen 4: Recover Password (3 Steps + Success) ---
+  function renderRecover() {
+    const r = ui.recovery;
+    const stepBar = r.step <= 3 ? `
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:4px">
+        ${['1. E-mail', '2. Código', '3. Nova senha'].map((lbl, idx) => `
+          <div>
+            <div style="height:5px;border-radius:999px;background:${idx + 1 <= r.step ? 'var(--royal)' : 'var(--border)'}"></div>
+            <div style="font-size:11px;font-weight:${idx + 1 === r.step ? '700' : '500'};color:${idx + 1 <= r.step ? 'var(--royal)' : 'var(--text-muted)'};margin-top:4px">${lbl}</div>
+          </div>
+        `).join('')}
+      </div>
+    ` : '';
+
+    let body = '';
+    if (r.step === 1) {
+      body = `
+        <h2 style="font-size:24px">Recuperar senha</h2>
+        <p class="text-sec" style="margin:0;font-size:14px">Digite o e-mail da sua conta para receber o código de recuperação.</p>
+        <form id="rec-step1-form" style="display:flex;flex-direction:column;gap:14px">
+          <div class="field-group">
+            <label class="field-label" for="rec-email">E-mail</label>
+            <input id="rec-email" class="input-control" type="email" value="${esc(r.email)}" placeholder="voce@email.com" required />
+          </div>
+          ${r.error ? `<div class="error-banner">${esc(r.error)}</div>` : ''}
+          <button class="btn-yellow" type="submit">Enviar código</button>
+        </form>
+        <div style="text-align:center;font-size:14px;color:var(--text-sec)">
+          Lembrou a senha? <button type="button" style="color:var(--royal);font-weight:700" data-nav="login">Voltar para entrar</button>
+        </div>
+      `;
+    } else if (r.step === 2) {
+      const now = Date.now();
+      const rem = Math.max(0, Math.floor((r.expiresAt - now) / 1000));
+      const cool = Math.max(0, 60 - Math.floor((now - r.lastSentAt) / 1000));
+      body = `
+        <h2 style="font-size:24px">Código de 6 dígitos</h2>
+        <p class="text-sec" style="margin:0;font-size:14px">${esc(r.info)}</p>
+        <div class="amber-banner" style="flex-direction:column;align-items:stretch;gap:6px;padding:14px">
+          <div style="font-weight:700;font-size:13px">E-mail simulado do protótipo</div>
+          <div style="font-size:12px;color:var(--text-sec)">Para ${esc(r.email)} — salvo apenas como hash SHA-256:</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-top:4px">
+            <span class="display-font" style="font-size:26px;font-weight:800;letter-spacing:6px;color:var(--royal)">${esc(r.simulatedCode || '')}</span>
+            <button type="button" id="rec-fill-code" style="color:var(--royal);font-weight:700;font-size:13px">Preencher</button>
+          </div>
+        </div>
+        <form id="rec-step2-form" style="display:flex;flex-direction:column;gap:12px">
+          <div class="field-group">
+            <label class="field-label" for="rec-code">Digite o código recebido</label>
+            <input id="rec-code" class="input-control" inputmode="numeric" maxlength="6" placeholder="000000" required />
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-sec)">
+            <span id="rec-valid-timer">Validade: ${String(Math.floor(rem / 60)).padStart(2, '0')}:${String(rem % 60).padStart(2, '0')}</span>
+            <span>Tentativas restantes: ${r.attemptsLeft}/5</span>
+          </div>
+          ${r.error ? `<div class="error-banner">${esc(r.error)}</div>` : ''}
+          <button class="btn-yellow" type="submit" ${r.attemptsLeft <= 0 ? 'disabled' : ''}>Verificar código</button>
+        </form>
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <button type="button" id="rec-resend-btn" ${cool > 0 ? 'disabled' : ''} style="color:var(--royal);font-weight:700;font-size:13px">
+            ${cool > 0 ? `Reenviar em ${cool}s` : 'Reenviar código'}
+          </button>
+          <button type="button" id="rec-other-email" style="color:var(--text-sec);font-weight:600;font-size:13px">Usar outro e-mail</button>
+        </div>
+      `;
+    } else if (r.step === 3) {
+      body = `
+        <h2 style="font-size:24px">Nova senha</h2>
+        <p class="text-sec" style="margin:0;font-size:14px">Exige no mínimo 6 caracteres. A nova senha é salva apenas como hash e também atualiza o Perfil.</p>
+        <form id="rec-step3-form" style="display:flex;flex-direction:column;gap:14px">
+          <div class="field-group">
+            <label class="field-label" for="rec-new-pass">Nova senha</label>
+            <div class="input-wrap">
+              <input id="rec-new-pass" class="input-control with-right-btn" type="password" placeholder="Pelo menos 6 caracteres" required />
+              <button type="button" class="input-eye-btn" data-toggle-eye="rec-new-pass">${svgEye(false)}</button>
+            </div>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="rec-conf-pass">Confirmar nova senha</label>
+            <div class="input-wrap">
+              <input id="rec-conf-pass" class="input-control with-right-btn" type="password" placeholder="Repita a nova senha" required />
+              <button type="button" class="input-eye-btn" data-toggle-eye="rec-conf-pass">${svgEye(false)}</button>
+            </div>
+          </div>
+          ${r.error ? `<div class="error-banner">${esc(r.error)}</div>` : ''}
+          <button class="btn-yellow" type="submit">Redefinir senha</button>
+        </form>
+      `;
+    } else {
+      body = `
+        <div style="text-align:center;padding:24px 0;display:flex;flex-direction:column;align-items:center;gap:14px">
+          <div style="width:74px;height:74px;border-radius:999px;background:var(--green-soft);color:var(--green);display:flex;align-items:center;justify-content:center;font-size:36px;font-weight:800">✓</div>
+          <h2 style="font-size:24px">Senha redefinida!</h2>
+          <p class="text-sec" style="margin:0;font-size:14px">Sua nova senha foi salva com hash criptográfico e já está ativa para entrar e em Editar meus dados.</p>
+          <button class="btn-yellow" data-nav="login" style="margin-top:8px">Voltar para entrar</button>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="royal-header"><div class="royal-header-inner">${logoHtml(21)}</div></div>
+      <div class="auth-body">${stepBar}${body}</div>
+    `;
+  }
+
+  // --- Screen 5: Home ---
+  function renderHome() {
+    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const recent = [...sum.monthTxs]
+      .sort((a, b) => (b.year - a.year) || (b.month - a.month) || (b.day - a.day) || (b.id - a.id))
+      .slice(0, 6);
+
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">
+          <div class="header-top-row">
+            ${logoHtml(19)}
+            <button class="user-pill" data-nav="profile">
+              <span>${esc(store.user.name)}</span>
+              ${avatarHtml(34)}
+            </button>
+          </div>
+          <div class="header-divider"></div>
+          ${monthSelectorHtml(ui.selectedMonth.year !== 2026)}
+          <div style="text-align:center;margin:14px 0 18px">
+            <div style="font-size:13px;color:rgba(255,255,255,0.82)">Saldo do mês</div>
+            <div class="display-font" style="font-size:34px;font-weight:800;letter-spacing:-0.6px;margin-top:2px">
+              ${esc(D.formatBrl(sum.balance))}
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="stat-white-card">
+              <div class="stat-label"><span style="color:var(--green)">↑</span> Ganhos</div>
+              <div class="stat-value text-green">${esc(D.formatBrl(sum.realizedIncome, { dropZeroCents: true }))}</div>
+            </div>
+            <div class="stat-white-card">
+              <div class="stat-label"><span style="color:var(--red)">↓</span> Despesas</div>
+              <div class="stat-value text-red">${esc(D.formatBrl(sum.realizedExpense, { dropZeroCents: true }))}</div>
+            </div>
+          </div>
+          <button class="pending-banner" id="home-open-pending">
+            <div>
+              <div style="font-size:12px;font-weight:700">Pendentes no mês</div>
+              <div style="font-size:12px;color:rgba(255,255,255,0.88);margin-top:2px">
+                a receber ${esc(D.formatBrl(sum.pendingReceivable, { dropZeroCents: true }))} · a pagar ${esc(D.formatBrl(sum.pendingPayable, { dropZeroCents: true }))}
+              </div>
+            </div>
+            ${svgChevronRight()}
+          </button>
+        </div>
+      </div>
+
+      <div class="page-body">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <h3 style="font-size:17px">Transações recentes</h3>
+          <button style="color:var(--royal);font-weight:700;font-size:13px" id="home-view-all">Ver tudo</button>
+        </div>
+
+        ${recent.length ? recent.map(txRowHtml).join('') : `
+          <div class="card" style="text-align:center;padding:28px">
+            <div style="font-weight:700">Nenhum lançamento neste mês</div>
+            <div class="text-sec" style="font-size:13px;margin-top:4px">Toque no botão + para registrar ganhos ou despesas.</div>
+          </div>
+        `}
+
+        <button class="card" style="display:flex;align-items:center;gap:12px;text-align:left;width:100%" data-nav="install">
+          <span style="width:44px;height:44px;border-radius:12px;background:rgba(29,53,168,0.1);color:var(--royal);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px">↓</span>
+          <span style="flex:1">
+            <div style="font-weight:700;font-size:14px">Instalar o app</div>
+            <div class="text-sec" style="font-size:12px;margin-top:2px">Adicione o Care Finances à tela inicial do celular ou computador.</div>
+          </span>
+          <span class="text-muted">${svgChevronRight()}</span>
+        </button>
+      </div>
+    `;
+  }
+
+  // --- Screen 6: Transactions ---
+  function renderTransactions() {
+    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const q = ui.txSearch.trim().toLowerCase();
+    const filtered = sum.monthTxs
+      .filter((t) => {
+        if (ui.txTab === 'INCOME' && t.type !== 'INCOME') return false;
+        if (ui.txTab === 'EXPENSE' && t.type !== 'EXPENSE') return false;
+        if (ui.txOnlyPending && !t.isPending) return false;
+        if (q) {
+          const catName = catById(t.categoryId).name.toLowerCase();
+          if (!catName.includes(q) && !t.note.toLowerCase().includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => (b.year - a.year) || (b.month - a.month) || (b.day - a.day) || (b.id - a.id));
+
+    // Group by date
+    const groups = [];
+    for (const tx of filtered) {
+      const key = `${tx.year}-${tx.month}-${tx.day}`;
+      let g = groups.find((x) => x.key === key);
+      if (!g) {
+        g = { key, label: D.formatGroupHeader(tx.year, tx.month, tx.day), items: [] };
+        groups.push(g);
+      }
+      g.items.push(tx);
+    }
+
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">
+          ${logoHtml(17)}
+          <h2 style="font-size:24px;margin-top:6px">Transações</h2>
+          ${monthSelectorHtml(true)}
+          <div class="grid-2" style="margin-top:14px">
+            <div class="stat-white-card">
+              <div class="stat-label">Ganhos</div>
+              <div class="stat-value text-green" style="font-size:18px">${esc(D.formatBrl(sum.realizedIncome))}</div>
+            </div>
+            <div class="stat-white-card">
+              <div class="stat-label">Despesas</div>
+              <div class="stat-value text-red" style="font-size:18px">${esc(D.formatBrl(sum.realizedExpense))}</div>
+            </div>
+            <div class="stat-translucent-card">
+              <div class="stat-label">A receber</div>
+              <div class="stat-value" style="font-size:18px">${esc(D.formatBrl(sum.pendingReceivable))}</div>
+            </div>
+            <div class="stat-translucent-card">
+              <div class="stat-label">A pagar</div>
+              <div class="stat-value" style="font-size:18px">${esc(D.formatBrl(sum.pendingPayable))}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="page-body">
+        <input id="tx-search" class="input-control" style="background:#fff" type="search" value="${esc(ui.txSearch)}" placeholder="Buscar por categoria ou nota" />
+
+        <div class="pill-row">
+          ${[['ALL', 'Todas'], ['INCOME', 'Receitas'], ['EXPENSE', 'Despesas']].map(([k, lbl]) => `
+            <button class="pill-btn ${ui.txTab === k ? 'active' : ''}" data-tx-tab="${k}">${lbl}</button>
+          `).join('')}
+        </div>
+
+        <label class="card" style="padding:12px 14px;display:flex;align-items:center;gap:10px;cursor:pointer">
+          <input id="tx-only-pending" type="checkbox" ${ui.txOnlyPending ? 'checked' : ''} style="width:18px;height:18px;accent-color:var(--royal)" />
+          <span style="font-weight:700;font-size:14px;flex:1">Somente pendentes</span>
+          <span style="font-size:12px;color:var(--text-muted)">a receber e a pagar</span>
+        </label>
+
+        <div style="font-size:12px;color:var(--text-muted)">
+          Toque em um lançamento para editar, excluir ou mudar a situação.
+        </div>
+
+        ${groups.length ? groups.map((g) => `
+          <div class="group-date-header">${esc(g.label)}</div>
+          ${g.items.map(txRowHtml).join('')}
+        `).join('') : `
+          <div class="card" style="text-align:center;padding:28px">
+            <div style="font-weight:700">Nenhum lançamento encontrado</div>
+            <div class="text-sec" style="font-size:13px;margin-top:4px">Ajuste a busca, os filtros ou troque o mês.</div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  // --- Screen 7: Add / Edit Transaction ---
+  function renderAddEditTx() {
+    const f = ui.txForm;
+    const isEdit = Boolean(ui.editTxId);
+    const eligibleCats = store.categories.filter((c) => c.type === 'BOTH' || c.type === f.type);
+    if (eligibleCats.length && !eligibleCats.some((c) => c.id === f.categoryId)) {
+      f.categoryId = eligibleCats[0].id;
+    }
+
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">
+          ${logoHtml(17)}
+          <div class="subpage-title-row">
+            <button class="icon-btn-light" data-back="1" aria-label="Voltar">${svgBack()}</button>
+            <h2 style="font-size:23px">${isEdit ? 'Editar transação' : 'Adicionar'}</h2>
+          </div>
+        </div>
+      </div>
+
+      <form class="page-body" id="tx-form">
+        <div class="seg-box">
+          <button type="button" class="seg-btn ${f.type === 'EXPENSE' ? 'expense-active' : ''}" data-txform-type="EXPENSE">DESPESA</button>
+          <button type="button" class="seg-btn ${f.type === 'INCOME' ? 'income-active' : ''}" data-txform-type="INCOME">RECEITA</button>
+        </div>
+
+        <label class="card" style="padding:12px 14px;display:flex;align-items:center;gap:10px;cursor:pointer">
+          <input id="txf-pending" type="checkbox" ${f.isPending ? 'checked' : ''} style="width:18px;height:18px;accent-color:var(--royal)" />
+          <span style="font-weight:700;font-size:14px;flex:1">Pendente</span>
+          <span style="font-size:12px;color:var(--text-muted)">${f.type === 'EXPENSE' ? 'A pagar — fora dos totais' : 'A receber — fora dos totais'}</span>
+        </label>
+
+        ${isEdit ? `
+          <button type="button" id="txf-quick-status" class="card" style="padding:12px 14px;display:flex;align-items:center;gap:10px;background:${f.isPending ? 'var(--green-soft)' : '#fff'};color:${f.isPending ? 'var(--green)' : 'var(--text)'};font-weight:700;font-size:13px">
+            ${f.isPending
+              ? (f.type === 'EXPENSE' ? '✓ Marcar como já pago (entrar nos totais)' : '✓ Marcar como já recebido (entrar nos totais)')
+              : '◷ Voltar para pendente (retirar dos totais)'}
+          </button>
+        ` : ''}
+
+        <div class="field-group">
+          <label class="field-label" for="txf-amount">Valor</label>
+          <div class="input-wrap">
+            <span class="amount-prefix">R$</span>
+            <input id="txf-amount" class="input-control amount-input" inputmode="decimal" value="${esc(f.amountText)}" placeholder="0,00" required />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">Categoria</label>
+          <div class="grid-3">
+            ${eligibleCats.map((c) => {
+              const sel = c.id === f.categoryId;
+              return `
+                <button type="button" class="cat-chip ${sel ? 'selected' : ''}" data-txform-cat="${c.id}">
+                  ${D.renderIconSvg(c.iconKey, 16, sel ? '#FFFFFF' : c.color)}
+                  <span>${esc(c.name)}</span>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="txf-note">Nota</label>
+          <input id="txf-note" class="input-control" style="background:#fff" type="text" value="${esc(f.note)}" placeholder="Adicionar uma nota" />
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="txf-date">Data</label>
+          <input id="txf-date" class="input-control" style="background:#fff" type="date" value="${esc(f.dateIso)}" required />
+        </div>
+
+        <label class="card" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;cursor:pointer">
+          <div>
+            <div style="font-weight:700;font-size:14px">Repetir todo mês</div>
+            <div style="font-size:12px;color:var(--text-muted)">Lançamento recorrente mensal</div>
+          </div>
+          <input id="txf-recurring" type="checkbox" ${f.isRecurring ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--royal)" />
+        </label>
+
+        ${f.error ? `<div class="error-banner">${esc(f.error)}</div>` : ''}
+
+        <button class="btn-yellow" type="submit">
+          ${isEdit ? 'Salvar alterações' : (f.type === 'EXPENSE' ? 'Adicionar despesa' : 'Adicionar receita')}
+        </button>
+
+        ${isEdit ? `
+          <button type="button" class="btn-outline-red" id="txf-delete-btn">Excluir lançamento</button>
+        ` : ''}
+      </form>
+    `;
+  }
+
+  // --- Screen 8: Reports (Interactive SVG Bar + Donut Charts) ---
+  function renderReports() {
+    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const series = [];
+    for (let offset = -5; offset <= 0; offset++) {
+      const ym = D.shiftMonth(ui.selectedMonth, offset);
+      const s = D.computeMonthSummary(store.transactions, ym);
+      series.push({ ym, income: s.realizedIncome, expense: s.realizedExpense });
+    }
+    const maxCentsRaw = Math.max(0, ...series.map((p) => Math.max(p.income, p.expense)));
+    const stepR = maxCentsRaw <= 200000 ? 500 : maxCentsRaw <= 400000 ? 1000 : 1500;
+    const maxR = Math.max(stepR * 4, Math.ceil((maxCentsRaw / 100) / stepR) * stepR);
+    const maxC = maxR * 100;
+
+    // SVG 6-month grouped bar chart
+    const svgW = 360, svgH = 176, padL = 38, padB = 26, padT = 10, plotW = svgW - padL - 8, plotH = svgH - padB - padT;
+    const colW = plotW / series.length;
+    const barW = Math.min(14, colW * 0.28);
+    let barsSvg = '';
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + (plotH * i) / 4;
+      const tick = Math.round(maxR * (1 - i / 4));
+      barsSvg += `<line x1="${padL}" y1="${y}" x2="${svgW - 8}" y2="${y}" stroke="#E1E6F2" stroke-width="1"/>`;
+      barsSvg += `<text x="${padL - 6}" y="${y + 3}" text-anchor="end" font-size="9.5" fill="#8C96B2">${tick}</text>`;
+    }
+    series.forEach((p, idx) => {
+      const cx = padL + colW * idx + colW / 2;
+      const incH = maxC > 0 ? (p.income / maxC) * plotH : 0;
+      const expH = maxC > 0 ? (p.expense / maxC) * plotH : 0;
+      const sel = ui.reportBarIndex === idx;
+      if (sel) {
+        barsSvg += `<rect x="${padL + colW * idx + 3}" y="${padT}" width="${colW - 6}" height="${plotH}" rx="6" fill="#EDF1F8"/>`;
+      }
+      barsSvg += `<rect x="${cx - barW - 2}" y="${padT + plotH - incH}" width="${barW}" height="${Math.max(0, incH)}" rx="3.5" fill="#1EA352" style="cursor:pointer" data-bar-idx="${idx}"/>`;
+      barsSvg += `<rect x="${cx + 2}" y="${padT + plotH - expH}" width="${barW}" height="${Math.max(0, expH)}" rx="3.5" fill="#E04848" style="cursor:pointer" data-bar-idx="${idx}"/>`;
+      barsSvg += `<text x="${cx}" y="${svgH - 8}" text-anchor="middle" font-size="10.5" font-weight="${sel ? '700' : '500'}" fill="${sel ? '#141C38' : '#8C96B2'}" style="cursor:pointer" data-bar-idx="${idx}">${D.MONTHS_SHORT[p.ym.month - 1]}</text>`;
+    });
+
+    const barTooltip = ui.reportBarIndex !== null && series[ui.reportBarIndex] ? (() => {
+      const p = series[ui.reportBarIndex];
+      return `
+        <div style="background:var(--surface-var);border-radius:10px;padding:8px 12px;margin-bottom:10px;display:flex;justify-content:space-between;font-size:12px;font-weight:700">
+          <span>${esc(D.MONTHS[p.ym.month - 1])} ${p.ym.year}</span>
+          <span><span class="text-green">${esc(D.formatBrl(p.income, { dropZeroCents: true }))}</span> · <span class="text-red">${esc(D.formatBrl(p.expense, { dropZeroCents: true }))}</span></span>
+        </div>
+      `;
+    })() : '';
+
+    // Realized expenses by category
+    const byCatMap = new Map();
+    sum.monthTxs.filter((t) => t.type === 'EXPENSE' && !t.isPending).forEach((t) => {
+      byCatMap.set(t.categoryId, (byCatMap.get(t.categoryId) || 0) + t.amountCents);
+    });
+    const slices = Array.from(byCatMap.entries())
+      .map(([catId, total]) => ({
+        cat: catById(catId),
+        total,
+        pct: sum.realizedExpense > 0 ? Math.round((total / sum.realizedExpense) * 100) : 0
+      }))
+      .sort((a, b) => b.total - a.total);
+
+    // SVG Donut chart
+    const r = 68, circ = 2 * Math.PI * r;
+    let offsetAcc = 0;
+    const donutSegs = slices.map((s) => {
+      const frac = sum.realizedExpense > 0 ? s.total / sum.realizedExpense : 0;
+      const len = Math.max(1, frac * circ - (slices.length > 1 ? 2 : 0));
+      const dashOffset = -offsetAcc;
+      offsetAcc += frac * circ;
+      const sel = ui.reportDonutCatId === s.cat.id;
+      return `<circle cx="96" cy="96" r="${r}" fill="none" stroke="${esc(s.cat.color)}" stroke-width="${sel ? 28 : 23}" stroke-dasharray="${len} ${circ}" stroke-dashoffset="${dashOffset}" transform="rotate(-90 96 96)" style="cursor:pointer" data-donut-cat="${s.cat.id}"/>`;
+    }).join('');
+    const selSlice = slices.find((s) => s.cat.id === ui.reportDonutCatId);
+
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">
+          ${logoHtml(17)}
+          <h2 style="font-size:24px;margin-top:6px">Relatórios</h2>
+          ${monthSelectorHtml(true)}
+        </div>
+      </div>
+
+      <div class="page-body">
+        <div class="card">
+          <h3 style="font-size:16px;margin-bottom:12px">Últimos 6 meses</h3>
+          ${barTooltip}
+          <svg viewBox="0 0 ${svgW} ${svgH}" style="width:100%;height:auto;display:block">${barsSvg}</svg>
+          <div style="display:flex;justify-content:center;gap:20px;margin-top:8px;font-size:12px;color:var(--text-sec)">
+            <span style="display:inline-flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:999px;background:var(--green);display:inline-block"></span>Receitas</span>
+            <span style="display:inline-flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:999px;background:var(--red);display:inline-block"></span>Despesas</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3 style="font-size:16px;margin-bottom:14px">Despesas por categoria</h3>
+          ${slices.length ? `
+            <div style="display:flex;justify-content:center;position:relative">
+              <svg width="192" height="192" viewBox="0 0 192 192">
+                ${donutSegs}
+                <text x="96" y="88" text-anchor="middle" font-size="10.5" font-weight="700" fill="#8C96B2">${esc((selSlice ? selSlice.cat.name : 'TOTAL').toUpperCase())}</text>
+                <text x="96" y="109" text-anchor="middle" font-family="Outfit,sans-serif" font-size="17" font-weight="800" fill="#141C38">${esc(D.formatBrl(selSlice ? selSlice.total : sum.realizedExpense, { dropZeroCents: true }))}</text>
+              </svg>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;margin-top:12px">
+              ${slices.map((s) => `
+                <button data-donut-cat="${s.cat.id}" style="display:flex;align-items:center;gap:10px;padding:7px 8px;border-radius:10px;background:${ui.reportDonutCatId === s.cat.id ? 'var(--surface-var)' : 'transparent'};text-align:left">
+                  <span style="width:10px;height:10px;border-radius:999px;background:${esc(s.cat.color)};flex-shrink:0"></span>
+                  <span style="flex:1;font-size:14px;font-weight:${ui.reportDonutCatId === s.cat.id ? '700' : '500'}">${esc(s.cat.name)}</span>
+                  <span style="width:38px;font-size:12px;color:var(--text-muted)">${s.pct}%</span>
+                  <span style="font-size:14px;font-weight:700">${esc(D.formatBrl(s.total))}</span>
+                </button>
+              `).join('')}
+            </div>
+          ` : `<p class="text-sec" style="font-size:13px;text-align:center;margin:14px 0">Nenhuma despesa paga neste mês. Lançamentos pendentes não entram nos gráficos.</p>`}
+        </div>
+
+        <div class="card">
+          <h3 style="font-size:16px">Pendentes no mês</h3>
+          <p class="text-sec" style="font-size:12px;margin:4px 0 12px">Valores previstos que ainda não entraram nos gráficos e totais acima.</p>
+          <div class="grid-2">
+            <div style="background:var(--green-soft);border-radius:14px;padding:12px">
+              <div style="font-size:11px;font-weight:700;color:var(--green)">A receber</div>
+              <div class="display-font text-green" style="font-size:17px;font-weight:800;margin-top:3px">${esc(D.formatBrl(sum.pendingReceivable))}</div>
+            </div>
+            <div style="background:var(--red-soft);border-radius:14px;padding:12px">
+              <div style="font-size:11px;font-weight:700;color:var(--red)">A pagar</div>
+              <div class="display-font text-red" style="font-size:17px;font-weight:800;margin-top:3px">${esc(D.formatBrl(sum.pendingPayable))}</div>
+            </div>
+          </div>
+          <div style="height:1px;background:var(--border);margin:12px 0"></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:13px">
+            <span style="font-weight:600;color:var(--text-sec)">Saldo previsto se tudo se realizar:</span>
+            <span style="font-weight:800;font-size:15px;color:${sum.projectedBalance >= 0 ? 'var(--text)' : 'var(--red)'}">${esc(D.formatBrl(sum.projectedBalance))}</span>
+          </div>
+        </div>
+
+        <div class="savings-card">
+          <div style="font-size:13px;color:rgba(255,255,255,0.85);font-weight:600">
+            ${sum.balance >= 0 ? 'Você economizou' : 'Resultado do mês'}
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:6px">
+            <span class="display-font" style="font-size:28px;font-weight:800">${esc(D.formatBrl(sum.balance))}</span>
+            ${sum.realizedIncome > 0 && sum.balance >= 0
+              ? `<span class="savings-pill">${sum.savingsPercent}% da renda</span>`
+              : (sum.balance < 0 ? `<span class="savings-pill">Despesas acima da renda</span>` : '')}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // --- Screen 9: Limits ---
+  function renderLimits() {
+    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const paidByCat = new Map();
+    sum.monthTxs.filter((t) => t.type === 'EXPENSE' && !t.isPending).forEach((t) => {
+      paidByCat.set(t.categoryId, (paidByCat.get(t.categoryId) || 0) + t.amountCents);
+    });
+    const monthLower = D.MONTHS[ui.selectedMonth.month - 1].toLowerCase();
+    const expCats = store.categories.filter((c) => c.type === 'EXPENSE' || c.type === 'BOTH');
+    const usedIds = new Set(store.limits.map((l) => l.categoryId));
+    const availCats = expCats.filter((c) => !usedIds.has(c.id));
+    const dropdownCats = availCats.length ? availCats : expCats;
+
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">
+          ${logoHtml(17)}
+          <div class="subpage-title-row">
+            <button class="icon-btn-light" data-back="1" aria-label="Voltar">${svgBack()}</button>
+            <div>
+              <h2 style="font-size:23px">Limites de despesas</h2>
+              <p class="header-subtitle">Quanto você quer gastar por categoria em ${esc(monthLower)}. Só contam as despesas já pagas — lançamentos pendentes ficam de fora.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="page-body">
+        ${store.limits.map((lim) => {
+          const cat = catById(lim.categoryId);
+          const spent = paidByCat.get(lim.categoryId) || 0;
+          const pct = lim.limitCents > 0 ? Math.round((spent / lim.limitCents) * 100) : 0;
+          const exceeded = spent > lim.limitCents;
+          const warn = pct >= 80;
+          const barColor = exceeded ? 'var(--red)' : warn ? 'var(--amber)' : 'var(--green)';
+          return `
+            <div class="card">
+              <div style="display:flex;align-items:center;gap:12px">
+                <span class="cat-badge" style="background:${esc(cat.color)}22;color:${esc(cat.color)}">
+                  ${D.renderIconSvg(cat.iconKey, 19, cat.color)}
+                </span>
+                <div style="flex:1;min-width:0">
+                  <div style="font-weight:700;font-size:14px">${esc(cat.name)}</div>
+                  <div class="text-sec" style="font-size:12px">${esc(D.formatBrl(spent))} de ${esc(D.formatBrl(lim.limitCents))}</div>
+                </div>
+                <span style="font-weight:800;font-size:14px;color:${barColor}">${pct}%</span>
+                <button style="color:var(--royal);padding:6px;font-weight:700" data-edit-limit="${lim.categoryId}" aria-label="Editar limite">✎</button>
+                <button style="color:var(--text-muted);padding:6px" data-del-limit="${lim.categoryId}" aria-label="Excluir limite">🗑</button>
+              </div>
+              <div class="progress-track" style="margin-top:10px">
+                <div class="progress-fill" style="width:${Math.min(100, pct)}%;background:${barColor}"></div>
+              </div>
+              ${warn ? `
+                <div class="amber-banner" style="margin-top:10px">
+                  <span style="color:var(--amber);font-weight:800">⚠</span>
+                  <span>${exceeded
+                    ? `Você ultrapassou o limite desta categoria (${pct}%).`
+                    : `Você já usou ${pct}% do limite desta categoria.`}</span>
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }).join('')}
+
+        <form class="card" id="new-limit-form" style="display:flex;flex-direction:column;gap:12px">
+          <h3 style="font-size:16px">Novo limite</h3>
+          <div class="grid-2">
+            <div class="field-group">
+              <label class="field-label" for="lim-cat">Categoria</label>
+              <select id="lim-cat" class="input-control">
+                ${dropdownCats.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="lim-val">Limite (R$)</label>
+              <input id="lim-val" class="input-control" inputmode="decimal" placeholder="0,00" required />
+            </div>
+          </div>
+          <button class="btn-yellow" type="submit">Adicionar</button>
+        </form>
+      </div>
+    `;
+  }
+
+  // --- Screen 10: Profile ---
+  function renderProfile() {
+    const u = store.user;
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">
+          ${logoHtml(17)}
+          <div style="display:flex;align-items:center;gap:14px;margin-top:16px">
+            ${avatarHtml(56)}
+            <div>
+              <div class="display-font" style="font-size:20px;font-weight:700">${esc(u.name)}</div>
+              <div style="font-size:13px;color:rgba(255,255,255,0.85)">${esc(u.email)}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="page-body">
+        <div class="card" style="padding:4px 0;overflow:hidden">
+          ${[
+            ['categories', 'Categorias', `${store.categories.length} categorias configuradas`],
+            ['edit_profile', 'Editar meus dados', 'Foto, nome, e-mail e senha'],
+            ['limits', 'Limites de despesas', `${store.limits.length} limite(s) ativos`],
+            ['reports', 'Relatórios', 'Gráficos mensais e economia'],
+            ['install', 'Instalar o app', 'Atalho na tela inicial e uso offline']
+          ].map(([route, title, sub], i, arr) => `
+            <button class="menu-row" data-nav="${route}">
+              <span style="flex:1">
+                <div style="font-weight:700;font-size:14px;color:var(--text)">${title}</div>
+                <div style="font-size:12px;color:var(--text-muted)">${sub}</div>
+              </span>
+              <span class="text-muted">${svgChevronRight()}</span>
+            </button>
+            ${i < arr.length - 1 ? '<div class="menu-divider"></div>' : ''}
+          `).join('')}
+        </div>
+
+        <div class="card" style="display:flex;flex-direction:column;gap:10px">
+          <div style="font-weight:700;font-size:14px">Dados de exemplo</div>
+          <div class="text-sec" style="font-size:12px;line-height:1.45">
+            Esta proposta usa os dados do protótipo Care Finances. Você pode apagar e adicionar transações livremente — e restaurar o exemplo quando quiser.
+          </div>
+          <button class="btn-outline" id="restore-sample-btn">↻ Restaurar dados de exemplo</button>
+        </div>
+
+        <button class="btn-outline-red" id="signout-btn">Sair</button>
+      </div>
+    `;
+  }
+
+  // --- Screen 11: Categories ---
+  function catFormHtml(prefix, state) {
+    const typeOpts = [['EXPENSE', 'Despesa'], ['INCOME', 'Receita'], ['BOTH', 'Ambos']];
+    return `
+      <div class="field-group">
+        <label class="field-label" for="${prefix}-name">Nome</label>
+        <input id="${prefix}-name" class="input-control" value="${esc(state.name)}" placeholder="Ex.: Assinaturas" required />
+      </div>
+      <div class="field-group">
+        <label class="field-label">Tipo</label>
+        <div class="seg-box">
+          ${typeOpts.map(([k, lbl]) => `
+            <button type="button" class="seg-btn ${state.type === k ? 'royal-active' : ''}" data-${prefix}-type="${k}">${lbl}</button>
+          `).join('')}
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">Ícone (${D.ICONS.length} opções)</label>
+        <div class="icon-grid">
+          ${D.ICONS.map((ic) => {
+            const sel = state.iconKey === ic.key;
+            return `
+              <button type="button" class="icon-opt" data-${prefix}-icon="${ic.key}" title="${esc(ic.label)}"
+                style="${sel ? `background:${esc(state.color)}22;border-color:${esc(state.color)};color:${esc(state.color)}` : ''}">
+                ${D.renderIconSvg(ic.key, 19, sel ? state.color : 'currentColor')}
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">Cor</label>
+        <div class="color-grid">
+          ${D.PRESET_COLORS.map((hex) => `
+            <button type="button" class="color-dot ${state.color.toLowerCase() === hex.toLowerCase() ? 'selected' : ''}"
+              style="background:${hex}" data-${prefix}-color="${hex}" aria-label="Cor ${hex}">
+              ${state.color.toLowerCase() === hex.toLowerCase() ? '✓' : ''}
+            </button>
+          `).join('')}
+        </div>
+        <label class="btn-outline" style="margin-top:8px;cursor:pointer">
+          Outra cor:
+          <input type="color" id="${prefix}-custom-color" value="${esc(state.color)}" style="width:28px;height:24px;border:none;background:none;cursor:pointer" />
+        </label>
+      </div>
+    `;
+  }
+
+  function renderCategories() {
+    const limitSet = new Set(store.limits.map((l) => l.categoryId));
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">
+          ${logoHtml(17)}
+          <div class="subpage-title-row">
+            <button class="icon-btn-light" data-back="1" aria-label="Voltar">${svgBack()}</button>
+            <div>
+              <h2 style="font-size:23px">Categorias</h2>
+              <p class="header-subtitle">Renomeie, troque o ícone e a cor. As mudanças valem para os lançamentos, relatórios e limites que já usam a categoria.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="page-body">
+        ${store.categories.map((cat) => {
+          const count = store.transactions.filter((t) => t.categoryId === cat.id).length;
+          const typeLabel = cat.type === 'EXPENSE' ? 'Despesa' : cat.type === 'INCOME' ? 'Receita' : 'Despesas e receitas';
+          const parts = [typeLabel];
+          if (count > 0) parts.push(`${count} lançamento${count > 1 ? 's' : ''}`);
+          if (limitSet.has(cat.id)) parts.push('com limite');
+          return `
+            <div class="card" style="padding:12px 14px;display:flex;align-items:center;gap:12px">
+              <span class="cat-badge" style="background:${esc(cat.color)}22;color:${esc(cat.color)}">
+                ${D.renderIconSvg(cat.iconKey, 19, cat.color)}
+              </span>
+              <div style="flex:1;min-width:0">
+                <div style="font-weight:700;font-size:14px">${esc(cat.name)}</div>
+                <div class="text-sec" style="font-size:12px">${esc(parts.join(' · '))}</div>
+              </div>
+              <button style="color:var(--royal);padding:6px;font-weight:700" data-edit-cat="${cat.id}" aria-label="Editar ${esc(cat.name)}">✎</button>
+              <button style="color:${count === 0 ? 'var(--red)' : 'var(--border)'};padding:6px" data-del-cat="${cat.id}" aria-label="Excluir ${esc(cat.name)}">🗑</button>
+            </div>
+          `;
+        }).join('')}
+
+        <form class="card" id="new-cat-form" style="display:flex;flex-direction:column;gap:14px">
+          <h3 style="font-size:16px">Nova categoria</h3>
+          ${catFormHtml('newcat', ui.catForm)}
+          <button class="btn-yellow" type="submit">Adicionar categoria</button>
+        </form>
+      </div>
+    `;
+  }
+
+  // --- Screen 12: Edit Profile ---
+  function renderEditProfile() {
+    const u = store.user;
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">
+          ${logoHtml(17)}
+          <div class="subpage-title-row">
+            <button class="icon-btn-light" data-back="1" aria-label="Voltar">${svgBack()}</button>
+            <h2 style="font-size:23px">Meus dados</h2>
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;margin-top:12px">
+            ${avatarHtml(46)}
+            <div>
+              <div style="font-weight:700">${esc(u.name)}</div>
+              <div style="font-size:12px;color:rgba(255,255,255,0.85)">${esc(u.email)}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="page-body">
+        <div class="card" style="display:flex;flex-direction:column;gap:12px">
+          <div style="font-weight:700;font-size:14px">Foto do perfil</div>
+          <div style="display:flex;align-items:center;gap:16px">
+            ${avatarHtml(64)}
+            <div style="flex:1;display:flex;flex-direction:column;gap:8px">
+              <label class="btn-outline" style="cursor:pointer">
+                Trocar foto
+                <input type="file" id="profile-photo-input" accept="image/*" hidden />
+              </label>
+              <button type="button" class="btn-outline-red" id="remove-photo-btn" ${u.photoDataUrl ? '' : 'disabled'}>Remover foto</button>
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--text-muted)">A foto é redimensionada antes de salvar e substitui as iniciais no Perfil e no Início.</div>
+        </div>
+
+        <form class="card" id="edit-identity-form" style="display:flex;flex-direction:column;gap:12px">
+          <div class="field-group">
+            <label class="field-label" for="ep-name">Nome</label>
+            <input id="ep-name" class="input-control" value="${esc(u.name)}" required />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="ep-email">E-mail</label>
+            <input id="ep-email" class="input-control" type="email" value="${esc(u.email)}" required />
+          </div>
+          <div id="ep-id-err"></div>
+          <button class="btn-yellow" type="submit">Salvar alterações</button>
+        </form>
+
+        <form class="card" id="change-pass-form" style="display:flex;flex-direction:column;gap:12px">
+          <div style="font-weight:700;font-size:14px">Alterar senha</div>
+          <div class="text-sec" style="font-size:12px">Nesta proposta, a senha atual padrão é 123456. A nova senha é guardada com hash — nunca em texto puro.</div>
+          <div class="field-group">
+            <label class="field-label" for="cp-curr">Senha atual</label>
+            <div class="input-wrap">
+              <input id="cp-curr" class="input-control with-right-btn" type="password" required />
+              <button type="button" class="input-eye-btn" data-toggle-eye="cp-curr">${svgEye(false)}</button>
+            </div>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="cp-new">Nova senha</label>
+            <div class="input-wrap">
+              <input id="cp-new" class="input-control with-right-btn" type="password" placeholder="Pelo menos 6 caracteres" required />
+              <button type="button" class="input-eye-btn" data-toggle-eye="cp-new">${svgEye(false)}</button>
+            </div>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="cp-conf">Confirmar nova senha</label>
+            <div class="input-wrap">
+              <input id="cp-conf" class="input-control with-right-btn" type="password" required />
+              <button type="button" class="input-eye-btn" data-toggle-eye="cp-conf">${svgEye(false)}</button>
+            </div>
+          </div>
+          <div id="cp-err"></div>
+          <button class="btn-royal" type="submit">Alterar senha</button>
+        </form>
+      </div>
+    `;
+  }
+
+  // --- Screen 13: Install PWA ---
+  function renderInstallApp() {
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">
+          ${logoHtml(17)}
+          <div class="subpage-title-row">
+            <button class="icon-btn-light" data-back="1" aria-label="Voltar">${svgBack()}</button>
+            <div>
+              <h2 style="font-size:23px">Instalar o app</h2>
+              <p class="header-subtitle">Use o Care Finances como PWA no celular e no computador, com acesso offline.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="page-body">
+        ${deferredInstallPrompt ? `
+          <div class="card" style="display:flex;flex-direction:column;gap:10px">
+            <div style="font-weight:700">Instalação rápida disponível</div>
+            <div class="text-sec" style="font-size:13px">Seu navegador suporta instalar o Care Finances diretamente na tela inicial.</div>
+            <button class="btn-yellow" id="trigger-pwa-install">Instalar Care Finances agora</button>
+          </div>
+        ` : ''}
+        <div class="card" style="display:flex;flex-direction:column;gap:8px">
+          <div style="font-weight:700">No Android / Chrome</div>
+          <div class="text-sec" style="font-size:13px">1. Toque no menu ⋮ do navegador.<br/>2. Escolha <b>Instalar aplicativo</b> ou <b>Adicionar à tela inicial</b>.</div>
+        </div>
+        <div class="card" style="display:flex;flex-direction:column;gap:8px">
+          <div style="font-weight:700">No iPhone / Safari</div>
+          <div class="text-sec" style="font-size:13px">1. Toque no botão <b>Compartilhar</b>.<br/>2. Selecione <b>Adicionar à Tela de Início</b>.</div>
+        </div>
+        <div class="card" style="display:flex;flex-direction:column;gap:8px">
+          <div style="font-weight:700">No Computador (Chrome ou Edge)</div>
+          <div class="text-sec" style="font-size:13px">Clique no ícone de instalação na barra de endereços para abrir o Care Finances como aplicativo de janela própria.</div>
+        </div>
+      </div>
+    `;
+  }
+
+  // --- Shell + Navigation ---
+  function render() {
+    const showNav = ['home', 'transactions', 'reports', 'profile', 'limits', 'categories', 'edit_profile', 'install'].includes(ui.route);
+    const activeTab = ['limits', 'categories', 'edit_profile', 'install'].includes(ui.route) ? 'profile' : ui.route;
+
+    let screenHtml = '';
+    if (ui.route === 'welcome') screenHtml = renderWelcome();
+    else if (ui.route === 'login') screenHtml = renderLogin();
+    else if (ui.route === 'signup') screenHtml = renderSignUp();
+    else if (ui.route === 'recover') screenHtml = renderRecover();
+    else if (ui.route === 'home') screenHtml = renderHome();
+    else if (ui.route === 'transactions') screenHtml = renderTransactions();
+    else if (ui.route === 'add_tx') screenHtml = renderAddEditTx();
+    else if (ui.route === 'reports') screenHtml = renderReports();
+    else if (ui.route === 'limits') screenHtml = renderLimits();
+    else if (ui.route === 'profile') screenHtml = renderProfile();
+    else if (ui.route === 'categories') screenHtml = renderCategories();
+    else if (ui.route === 'edit_profile') screenHtml = renderEditProfile();
+    else if (ui.route === 'install') screenHtml = renderInstallApp();
+
+    const railHtml = showNav ? `
+      <aside class="desktop-rail" aria-label="Navegação principal">
+        <div class="rail-brand">${logoHtml(19)}</div>
+        <button class="rail-add-btn" data-nav="add_tx">${navSvg('add')}<span>Adicionar</span></button>
+        ${[['home', 'Início'], ['transactions', 'Transações'], ['reports', 'Relatórios'], ['profile', 'Perfil']].map(([r, lbl]) => `
+          <button class="rail-item ${activeTab === r ? 'active' : ''}" data-nav="${r}">${navSvg(r)}<span>${lbl}</span></button>
+        `).join('')}
+      </aside>
+    ` : '';
+
+    const bottomNavHtml = showNav ? `
+      <nav class="bottom-nav" aria-label="Navegação inferior">
+        <button class="nav-tab ${activeTab === 'home' ? 'active' : ''}" data-nav="home">${navSvg('home')}<span>Início</span></button>
+        <button class="nav-tab ${activeTab === 'transactions' ? 'active' : ''}" data-nav="transactions">${navSvg('transactions')}<span>Transações</span></button>
+        <div class="nav-add-wrap">
+          <button class="nav-add-btn" data-nav="add_tx" aria-label="Adicionar transação">${navSvg('add')}</button>
+        </div>
+        <button class="nav-tab ${activeTab === 'reports' ? 'active' : ''}" data-nav="reports">${navSvg('reports')}<span>Relatórios</span></button>
+        <button class="nav-tab ${activeTab === 'profile' ? 'active' : ''}" data-nav="profile">${navSvg('profile')}<span>Perfil</span></button>
+      </nav>
+    ` : '';
+
+    document.getElementById('app').innerHTML = `
+      <div class="app-shell ${showNav ? 'with-nav' : ''}">
+        ${railHtml}
+        <main class="app-main ${showNav ? '' : 'no-nav'}">${screenHtml}</main>
+        ${bottomNavHtml}
+      </div>
+    `;
+    bindEvents();
+  }
+
+  // --- Event Binding ---
+  function bindEvents() {
+    document.querySelectorAll('[data-nav]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const target = el.dataset.nav;
+        if (target === 'recover-reset') return navigate('recover', { reset: true });
+        if (target === 'transactions') {
+          ui.txSearch = ''; ui.txTab = 'ALL'; ui.txOnlyPending = false;
+        }
+        navigate(target);
+      });
+    });
+
+    document.querySelectorAll('[data-back]').forEach((el) => {
+      el.addEventListener('click', () => {
+        if (['limits', 'categories', 'edit_profile', 'install'].includes(ui.route)) navigate('profile');
+        else navigate('home');
+      });
+    });
+
+    document.querySelectorAll('[data-month-delta]').forEach((el) => {
+      el.addEventListener('click', () => {
+        ui.selectedMonth = D.shiftMonth(ui.selectedMonth, Number(el.dataset.monthDelta));
+        ui.reportBarIndex = null;
+        ui.reportDonutCatId = null;
+        render();
+      });
+    });
+
+    document.querySelectorAll('[data-edit-tx]').forEach((el) => {
+      el.addEventListener('click', () => navigate('add_tx', { txId: Number(el.dataset.editTx) }));
+    });
+
+    document.querySelectorAll('[data-toggle-eye]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const inp = document.getElementById(btn.dataset.toggleEye);
+        if (!inp) return;
+        const show = inp.type === 'password';
+        inp.type = show ? 'text' : 'password';
+        btn.innerHTML = svgEye(show);
+      });
+    });
+
+    document.querySelectorAll('[data-social]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        store.user.isLoggedIn = true;
+        D.saveStore(store);
+        showToast(`Entrada simulada via ${btn.dataset.social}`);
+        navigate('home');
+      });
+    });
+
+    document.querySelectorAll('[data-open-terms]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openModal(`
+          <h3>Termos de Uso e Privacidade</h3>
+          <p class="text-sec" style="font-size:13px;line-height:1.5;margin:0">
+            No protótipo Care Finances, todos os seus dados permanecem salvos localmente no navegador. Senhas e códigos de recuperação são armazenados exclusivamente como hash criptográfico SHA-256 com salt.
+          </p>
+          <button class="btn-royal" id="modal-ok">Entendi</button>
+        `);
+        document.getElementById('modal-ok').addEventListener('click', closeModal);
+      });
+    });
+
+    // Login form
+    const loginForm = document.getElementById('login-form');
+    if (loginForm) {
+      loginForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const email = document.getElementById('login-email').value.trim();
+        const pass = document.getElementById('login-pass').value;
+        const err = document.getElementById('login-err');
+        const effectivePass = !pass && email.toLowerCase() === store.user.email.toLowerCase() ? '123456' : pass;
+        if (email.toLowerCase() === store.user.email.toLowerCase()) {
+          const ok = await D.verifySecret(effectivePass, store.user.passwordHash);
+          if (!ok) {
+            err.innerHTML = `<div class="error-banner">E-mail ou senha incorretos.</div>`;
+            return;
+          }
+        } else if (effectivePass.length < 6) {
+          err.innerHTML = `<div class="error-banner">A senha deve ter pelo menos 6 caracteres.</div>`;
+          return;
+        } else {
+          store.user.email = email;
+          store.user.passwordHash = await D.hashSecret(effectivePass);
+        }
+        store.user.isLoggedIn = true;
+        D.saveStore(store);
+        navigate('home');
+      });
+    }
+
+    // Signup form
+    const signupForm = document.getElementById('signup-form');
+    if (signupForm) {
+      signupForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const name = document.getElementById('su-name').value.trim();
+        const email = document.getElementById('su-email').value.trim();
+        const pass = document.getElementById('su-pass').value;
+        const err = document.getElementById('signup-err');
+        if (name.length < 2) { err.innerHTML = `<div class="error-banner">Informe seu nome.</div>`; return; }
+        if (!email.includes('@')) { err.innerHTML = `<div class="error-banner">Informe um e-mail válido.</div>`; return; }
+        if (pass.length < 6) { err.innerHTML = `<div class="error-banner">A senha deve ter no mínimo 6 caracteres.</div>`; return; }
+        store.user.name = name;
+        store.user.email = email;
+        store.user.passwordHash = await D.hashSecret(pass);
+        store.user.isLoggedIn = true;
+        D.saveStore(store);
+        navigate('home');
+      });
+    }
+
+    // Recovery forms
+    const rec1 = document.getElementById('rec-step1-form');
+    if (rec1) {
+      rec1.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const email = document.getElementById('rec-email').value.trim();
+        if (!email.includes('@')) { ui.recovery.error = 'Informe um e-mail válido.'; render(); return; }
+        const code = D.generateSixDigitCode();
+        const now = Date.now();
+        ui.recovery = {
+          step: 2,
+          email,
+          codeHash: await D.hashSecret(code),
+          simulatedCode: code,
+          expiresAt: now + 10 * 60 * 1000,
+          lastSentAt: now,
+          attemptsLeft: 5,
+          error: '',
+          info: 'Se este e-mail estiver cadastrado, enviamos um código de 6 dígitos válido por 10 minutos.'
+        };
+        render();
+        startRecoveryTick();
+      });
+    }
+    const fillCodeBtn = document.getElementById('rec-fill-code');
+    if (fillCodeBtn) {
+      fillCodeBtn.addEventListener('click', () => {
+        const inp = document.getElementById('rec-code');
+        if (inp) inp.value = ui.recovery.simulatedCode || '';
+      });
+    }
+    const rec2 = document.getElementById('rec-step2-form');
+    if (rec2) {
+      rec2.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const code = document.getElementById('rec-code').value.trim();
+        if (Date.now() > ui.recovery.expiresAt) {
+          ui.recovery.error = 'Código expirado. Reenvie um novo código.'; render(); return;
+        }
+        if (ui.recovery.attemptsLeft <= 0) {
+          ui.recovery.error = 'Limite de 5 tentativas atingido.'; render(); return;
+        }
+        const ok = await D.verifySecret(code, ui.recovery.codeHash);
+        if (ok) {
+          ui.recovery.step = 3;
+          ui.recovery.error = '';
+          render();
+        } else {
+          ui.recovery.attemptsLeft -= 1;
+          ui.recovery.error = ui.recovery.attemptsLeft > 0
+            ? `Código incorreto. Tentativas restantes: ${ui.recovery.attemptsLeft}.`
+            : 'Limite de 5 tentativas atingido. Solicite um novo código.';
+          render();
+          startRecoveryTick();
+        }
+      });
+    }
+    const resendBtn = document.getElementById('rec-resend-btn');
+    if (resendBtn) {
+      resendBtn.addEventListener('click', async () => {
+        const code = D.generateSixDigitCode();
+        const now = Date.now();
+        ui.recovery.codeHash = await D.hashSecret(code);
+        ui.recovery.simulatedCode = code;
+        ui.recovery.expiresAt = now + 10 * 60 * 1000;
+        ui.recovery.lastSentAt = now;
+        ui.recovery.attemptsLeft = 5;
+        ui.recovery.error = '';
+        ui.recovery.info = 'Novo código enviado! Válido por 10 minutos.';
+        render();
+        startRecoveryTick();
+      });
+    }
+    const otherEmailBtn = document.getElementById('rec-other-email');
+    if (otherEmailBtn) {
+      otherEmailBtn.addEventListener('click', () => {
+        ui.recovery.step = 1; ui.recovery.error = ''; render();
+      });
+    }
+    const rec3 = document.getElementById('rec-step3-form');
+    if (rec3) {
+      rec3.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const p1 = document.getElementById('rec-new-pass').value;
+        const p2 = document.getElementById('rec-conf-pass').value;
+        if (p1.length < 6) { ui.recovery.error = 'A nova senha deve ter no mínimo 6 caracteres.'; render(); return; }
+        if (p1 !== p2) { ui.recovery.error = 'As senhas não conferem.'; render(); return; }
+        store.user.passwordHash = await D.hashSecret(p1);
+        D.saveStore(store);
+        ui.recovery.step = 4;
+        ui.recovery.simulatedCode = null;
+        ui.recovery.codeHash = null;
+        render();
+      });
+    }
+
+    // Home shortcuts
+    const homePending = document.getElementById('home-open-pending');
+    if (homePending) {
+      homePending.addEventListener('click', () => {
+        ui.txSearch = ''; ui.txTab = 'ALL'; ui.txOnlyPending = true;
+        navigate('transactions');
+      });
+    }
+    const homeAll = document.getElementById('home-view-all');
+    if (homeAll) {
+      homeAll.addEventListener('click', () => {
+        ui.txSearch = ''; ui.txTab = 'ALL'; ui.txOnlyPending = false;
+        navigate('transactions');
+      });
+    }
+
+    // Transactions filters
+    const txSearch = document.getElementById('tx-search');
+    if (txSearch) {
+      txSearch.addEventListener('input', (e) => {
+        ui.txSearch = e.target.value;
+        render();
+        const ref = document.getElementById('tx-search');
+        if (ref) { ref.focus(); ref.setSelectionRange(ref.value.length, ref.value.length); }
+      });
+    }
+    document.querySelectorAll('[data-tx-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => { ui.txTab = btn.dataset.txTab; render(); });
+    });
+    const txPendCheck = document.getElementById('tx-only-pending');
+    if (txPendCheck) {
+      txPendCheck.addEventListener('change', (e) => { ui.txOnlyPending = e.target.checked; render(); });
+    }
+
+    // Add/Edit Transaction form
+    const txForm = document.getElementById('tx-form');
+    if (txForm) {
+      const syncTxInputs = () => {
+        ui.txForm.amountText = document.getElementById('txf-amount').value;
+        ui.txForm.note = document.getElementById('txf-note').value;
+        ui.txForm.dateIso = document.getElementById('txf-date').value;
+        ui.txForm.isPending = document.getElementById('txf-pending').checked;
+        ui.txForm.isRecurring = document.getElementById('txf-recurring').checked;
+      };
+      document.querySelectorAll('[data-txform-type]').forEach((b) => {
+        b.addEventListener('click', () => { syncTxInputs(); ui.txForm.type = b.dataset.txformType; render(); });
+      });
+      document.querySelectorAll('[data-txform-cat]').forEach((b) => {
+        b.addEventListener('click', () => { syncTxInputs(); ui.txForm.categoryId = Number(b.dataset.txformCat); render(); });
+      });
+      const qs = document.getElementById('txf-quick-status');
+      if (qs) qs.addEventListener('click', () => { syncTxInputs(); ui.txForm.isPending = !ui.txForm.isPending; render(); });
+
+      const delBtn = document.getElementById('txf-delete-btn');
+      if (delBtn) {
+        delBtn.addEventListener('click', () => {
+          openModal(`
+            <h3>Excluir lançamento?</h3>
+            <p class="text-sec" style="font-size:13px;margin:0">O saldo, relatórios e limites serão recalculados imediatamente.</p>
+            <div class="grid-2">
+              <button class="btn-outline" id="m-cancel">Cancelar</button>
+              <button class="btn-outline-red" id="m-del">Excluir</button>
+            </div>
+          `);
+          document.getElementById('m-cancel').addEventListener('click', closeModal);
+          document.getElementById('m-del').addEventListener('click', () => {
+            store.transactions = store.transactions.filter((t) => t.id !== ui.editTxId);
+            D.saveStore(store);
+            closeModal();
+            showToast('Lançamento excluído.');
+            navigate('transactions');
+          });
+        });
+      }
+
+      txForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        syncTxInputs();
+        const cents = D.parseBrlToCents(ui.txForm.amountText);
+        if (!cents || cents <= 0) {
+          ui.txForm.error = 'Informe um valor válido maior que R$ 0,00.';
+          render();
+          return;
+        }
+        const [y, m, d] = ui.txForm.dateIso.split('-').map(Number);
+        if (ui.editTxId) {
+          const idx = store.transactions.findIndex((t) => t.id === ui.editTxId);
+          if (idx >= 0) {
+            store.transactions[idx] = {
+              id: ui.editTxId,
+              type: ui.txForm.type,
+              amountCents: cents,
+              categoryId: ui.txForm.categoryId,
+              note: ui.txForm.note.trim(),
+              year: y, month: m, day: d,
+              isPending: ui.txForm.isPending,
+              isRecurring: ui.txForm.isRecurring
+            };
+          }
+          showToast('Transação atualizada.');
+        } else {
+          store.transactions.push({
+            id: store.nextTransactionId++,
+            type: ui.txForm.type,
+            amountCents: cents,
+            categoryId: ui.txForm.categoryId,
+            note: ui.txForm.note.trim(),
+            year: y, month: m, day: d,
+            isPending: ui.txForm.isPending,
+            isRecurring: ui.txForm.isRecurring
+          });
+          if (ui.txForm.isRecurring) {
+            for (let off = 1; off <= 2; off++) {
+              const nxt = D.shiftMonth({ year: y, month: m }, off);
+              const maxDay = new Date(nxt.year, nxt.month, 0).getDate();
+              store.transactions.push({
+                id: store.nextTransactionId++,
+                type: ui.txForm.type,
+                amountCents: cents,
+                categoryId: ui.txForm.categoryId,
+                note: ui.txForm.note.trim(),
+                year: nxt.year, month: nxt.month, day: Math.min(d, maxDay),
+                isPending: true,
+                isRecurring: true
+              });
+            }
+          }
+          showToast(ui.txForm.type === 'EXPENSE' ? 'Despesa adicionada.' : 'Receita adicionada.');
+        }
+        ui.selectedMonth = { year: y, month: m };
+        D.saveStore(store);
+        navigate('home');
+      });
+    }
+
+    // Reports chart interactions
+    document.querySelectorAll('[data-bar-idx]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const idx = Number(el.dataset.barIdx);
+        ui.reportBarIndex = ui.reportBarIndex === idx ? null : idx;
+        render();
+      });
+    });
+    document.querySelectorAll('[data-donut-cat]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const id = Number(el.dataset.donutCat);
+        ui.reportDonutCatId = ui.reportDonutCatId === id ? null : id;
+        render();
+      });
+    });
+
+    // Limits
+    const limForm = document.getElementById('new-limit-form');
+    if (limForm) {
+      limForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const catId = Number(document.getElementById('lim-cat').value);
+        const cents = D.parseBrlToCents(document.getElementById('lim-val').value);
+        if (!cents || cents <= 0) { showToast('Informe um limite maior que R$ 0,00.'); return; }
+        const idx = store.limits.findIndex((l) => l.categoryId === catId);
+        if (idx >= 0) store.limits[idx].limitCents = cents;
+        else store.limits.push({ categoryId: catId, limitCents: cents });
+        D.saveStore(store);
+        showToast('Limite salvo com sucesso.');
+        render();
+      });
+    }
+    document.querySelectorAll('[data-edit-limit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const catId = Number(btn.dataset.editLimit);
+        const lim = store.limits.find((l) => l.categoryId === catId);
+        const cat = catById(catId);
+        openModal(`
+          <h3>Editar limite · ${esc(cat.name)}</h3>
+          <input id="m-lim-val" class="input-control" inputmode="decimal" value="${(lim.limitCents / 100).toFixed(2).replace('.', ',')}" />
+          <div class="grid-2">
+            <button class="btn-outline" id="m-cancel">Cancelar</button>
+            <button class="btn-yellow" id="m-save">Salvar</button>
+          </div>
+        `);
+        document.getElementById('m-cancel').addEventListener('click', closeModal);
+        document.getElementById('m-save').addEventListener('click', () => {
+          const cents = D.parseBrlToCents(document.getElementById('m-lim-val').value);
+          if (!cents || cents <= 0) return;
+          lim.limitCents = cents;
+          D.saveStore(store);
+          closeModal();
+          showToast('Limite atualizado.');
+          render();
+        });
+      });
+    });
+    document.querySelectorAll('[data-del-limit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const catId = Number(btn.dataset.delLimit);
+        store.limits = store.limits.filter((l) => l.categoryId !== catId);
+        D.saveStore(store);
+        showToast('Limite removido.');
+        render();
+      });
+    });
+
+    // Profile actions
+    const restoreBtn = document.getElementById('restore-sample-btn');
+    if (restoreBtn) {
+      restoreBtn.addEventListener('click', () => {
+        openModal(`
+          <h3>Restaurar dados de exemplo?</h3>
+          <p class="text-sec" style="font-size:13px;margin:0">Todas as transações, limites, categorias e perfil voltarão aos dados iniciais do protótipo.</p>
+          <div class="grid-2">
+            <button class="btn-outline" id="m-cancel">Cancelar</button>
+            <button class="btn-royal" id="m-restore">Restaurar</button>
+          </div>
+        `);
+        document.getElementById('m-cancel').addEventListener('click', closeModal);
+        document.getElementById('m-restore').addEventListener('click', async () => {
+          store = await D.buildDefaultStore(true);
+          D.saveStore(store);
+          ui.selectedMonth = { year: 2026, month: 12 };
+          closeModal();
+          showToast('Dados de exemplo restaurados.');
+          render();
+        });
+      });
+    }
+    const signoutBtn = document.getElementById('signout-btn');
+    if (signoutBtn) {
+      signoutBtn.addEventListener('click', () => {
+        store.user.isLoggedIn = false;
+        D.saveStore(store);
+        navigate('welcome');
+      });
+    }
+
+    // Categories form & edit/delete
+    const newCatForm = document.getElementById('new-cat-form');
+    if (newCatForm) {
+      const syncNewCat = () => { ui.catForm.name = document.getElementById('newcat-name').value; };
+      document.querySelectorAll('[data-newcat-type]').forEach((b) => b.addEventListener('click', () => { syncNewCat(); ui.catForm.type = b.dataset.newcatType; render(); }));
+      document.querySelectorAll('[data-newcat-icon]').forEach((b) => b.addEventListener('click', () => { syncNewCat(); ui.catForm.iconKey = b.dataset.newcatIcon; render(); }));
+      document.querySelectorAll('[data-newcat-color]').forEach((b) => b.addEventListener('click', () => { syncNewCat(); ui.catForm.color = b.dataset.newcatColor; render(); }));
+      document.getElementById('newcat-custom-color').addEventListener('input', (e) => { syncNewCat(); ui.catForm.color = e.target.value; render(); });
+      newCatForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const name = document.getElementById('newcat-name').value.trim();
+        if (!name) return;
+        store.categories.push({ id: store.nextCategoryId++, name, type: ui.catForm.type, iconKey: ui.catForm.iconKey, color: ui.catForm.color });
+        D.saveStore(store);
+        ui.catForm.name = '';
+        showToast('Categoria adicionada.');
+        render();
+      });
+    }
+    document.querySelectorAll('[data-del-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number(btn.dataset.delCat);
+        const inUse = store.transactions.filter((t) => t.categoryId === id).length;
+        if (inUse > 0) { showToast(`Categoria em uso por ${inUse} lançamento(s).`); return; }
+        store.categories = store.categories.filter((c) => c.id !== id);
+        store.limits = store.limits.filter((l) => l.categoryId !== id);
+        D.saveStore(store);
+        showToast('Categoria excluída.');
+        render();
+      });
+    });
+    document.querySelectorAll('[data-edit-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cat = store.categories.find((c) => c.id === Number(btn.dataset.editCat));
+        const draft = { ...cat };
+        const paintEditModal = () => {
+          openModal(`
+            <h3>Editar categoria</h3>
+            ${catFormHtml('editcat', draft)}
+            <div class="grid-2" style="margin-top:6px">
+              <button type="button" class="btn-outline" id="m-cancel">Cancelar</button>
+              <button type="button" class="btn-yellow" id="m-save">Salvar</button>
+            </div>
+          `);
+          const syncDraft = () => { draft.name = document.getElementById('editcat-name').value; };
+          document.querySelectorAll('[data-editcat-type]').forEach((b) => b.addEventListener('click', () => { syncDraft(); draft.type = b.dataset.editcatType; paintEditModal(); }));
+          document.querySelectorAll('[data-editcat-icon]').forEach((b) => b.addEventListener('click', () => { syncDraft(); draft.iconKey = b.dataset.editcatIcon; paintEditModal(); }));
+          document.querySelectorAll('[data-editcat-color]').forEach((b) => b.addEventListener('click', () => { syncDraft(); draft.color = b.dataset.editcatColor; paintEditModal(); }));
+          document.getElementById('editcat-custom-color').addEventListener('input', (e) => { syncDraft(); draft.color = e.target.value; paintEditModal(); });
+          document.getElementById('m-cancel').addEventListener('click', closeModal);
+          document.getElementById('m-save').addEventListener('click', () => {
+            syncDraft();
+            if (!draft.name.trim()) return;
+            cat.name = draft.name.trim();
+            cat.type = draft.type;
+            cat.iconKey = draft.iconKey;
+            cat.color = draft.color;
+            D.saveStore(store);
+            closeModal();
+            showToast('Categoria atualizada.');
+            render();
+          });
+        };
+        paintEditModal();
+      });
+    });
+
+    // Edit Profile (photo resize via Canvas, identity, hashed password)
+    const photoInput = document.getElementById('profile-photo-input');
+    if (photoInput) {
+      photoInput.addEventListener('change', (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          const img = new Image();
+          img.onload = () => {
+            const maxDim = 256;
+            const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(img.width * scale));
+            canvas.height = Math.max(1, Math.round(img.height * scale));
+            canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+            store.user.photoDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+            D.saveStore(store);
+            showToast('Foto do perfil atualizada.');
+            render();
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+    const removePhotoBtn = document.getElementById('remove-photo-btn');
+    if (removePhotoBtn) {
+      removePhotoBtn.addEventListener('click', () => {
+        openModal(`
+          <h3>Remover foto do perfil?</h3>
+          <p class="text-sec" style="font-size:13px;margin:0">O avatar voltará a mostrar suas iniciais no Perfil e no Início.</p>
+          <div class="grid-2">
+            <button class="btn-outline" id="m-cancel">Cancelar</button>
+            <button class="btn-outline-red" id="m-rem">Remover</button>
+          </div>
+        `);
+        document.getElementById('m-cancel').addEventListener('click', closeModal);
+        document.getElementById('m-rem').addEventListener('click', () => {
+          store.user.photoDataUrl = null;
+          D.saveStore(store);
+          closeModal();
+          showToast('Foto removida.');
+          render();
+        });
+      });
+    }
+    const editIdForm = document.getElementById('edit-identity-form');
+    if (editIdForm) {
+      editIdForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const name = document.getElementById('ep-name').value.trim();
+        const email = document.getElementById('ep-email').value.trim();
+        const err = document.getElementById('ep-id-err');
+        if (name.length < 2) { err.innerHTML = `<div class="error-banner">Informe um nome válido.</div>`; return; }
+        if (!email.includes('@')) { err.innerHTML = `<div class="error-banner">Informe um e-mail válido.</div>`; return; }
+        store.user.name = name;
+        store.user.email = email;
+        D.saveStore(store);
+        showToast('Dados atualizados.');
+        render();
+      });
+    }
+    const changePassForm = document.getElementById('change-pass-form');
+    if (changePassForm) {
+      changePassForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const curr = document.getElementById('cp-curr').value;
+        const np = document.getElementById('cp-new').value;
+        const cp = document.getElementById('cp-conf').value;
+        const err = document.getElementById('cp-err');
+        const ok = await D.verifySecret(curr, store.user.passwordHash);
+        if (!ok) { err.innerHTML = `<div class="error-banner">A senha atual está incorreta.</div>`; return; }
+        if (np.length < 6) { err.innerHTML = `<div class="error-banner">A nova senha precisa ter pelo menos 6 caracteres.</div>`; return; }
+        if (np !== cp) { err.innerHTML = `<div class="error-banner">A confirmação da nova senha não confere.</div>`; return; }
+        store.user.passwordHash = await D.hashSecret(np);
+        D.saveStore(store);
+        showToast('Senha alterada e protegida com hash.');
+        render();
+      });
+    }
+
+    // PWA install button
+    const pwaBtn = document.getElementById('trigger-pwa-install');
+    if (pwaBtn && deferredInstallPrompt) {
+      pwaBtn.addEventListener('click', async () => {
+        deferredInstallPrompt.prompt();
+        await deferredInstallPrompt.userChoice;
+        deferredInstallPrompt = null;
+        render();
+      });
+    }
+  }
+
+  // Bootstrap
+  (async () => {
+    store = await D.loadStore();
+    ui.route = store.user.isLoggedIn ? 'home' : 'welcome';
+    render();
+  })();
+})();

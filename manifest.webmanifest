@@ -1,0 +1,20 @@
+{
+  "name": "Care Finances",
+  "short_name": "Care Finances",
+  "description": "Seu dinheiro sob controle, de um jeito simples e sem complicação.",
+  "lang": "pt-BR",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F4F6FB",
+  "theme_color": "#1D35A8",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
