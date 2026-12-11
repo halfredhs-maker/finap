@@ -483,10 +483,12 @@ button { cursor: pointer; border: none; background: transparent; }
 }
 
 /* Segmented pills */
-.pill-row { display: flex; gap: 8px; }
+.pill-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .pill-btn {
   flex: 1;
+  min-width: 72px;
   height: 40px;
+  padding: 0 10px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface);

@@ -32,8 +32,11 @@
     // Reports interactive state
     reportBarIndex: null,
     reportDonutCatId: null,
-    // Categories form state
+    // Categories list filters & create form state
+    catSearch: '',
+    catTypeFilter: 'ALL', // ALL | EXPENSE | INCOME | BOTH
     catForm: { name: '', type: 'EXPENSE', iconKey: 'restaurant', color: '#E55353' },
+    catFormError: '',
     // Supabase Auth password recovery state
     recovery: defaultRecoveryState(),
     recoveryTimer: null
@@ -100,6 +103,14 @@
     }
     if (route === 'recover' && opts.reset) {
       ui.recovery = defaultRecoveryState();
+    }
+    if (route === 'categories' && opts.resetFilters) {
+      ui.catSearch = '';
+      ui.catTypeFilter = 'ALL';
+    }
+    if (route === 'new_category') {
+      ui.catForm = { name: '', type: 'EXPENSE', iconKey: 'restaurant', color: '#E55353' };
+      ui.catFormError = '';
     }
     window.scrollTo({ top: 0, behavior: 'instant' });
     render();
@@ -967,8 +978,16 @@
   }
 
   // --- Screen 11: Categories ---
+  function normalizeSearchText(str) {
+    return String(str || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+  }
+
   function catFormHtml(prefix, state) {
-    const typeOpts = [['EXPENSE', 'Despesa'], ['INCOME', 'Receita'], ['BOTH', 'Ambos']];
+    const typeOpts = [['EXPENSE', 'Despesa'], ['INCOME', 'Receita'], ['BOTH', 'Ambas']];
     return `
       <div class="field-group">
         <label class="field-label" for="${prefix}-name">Nome</label>
@@ -1016,6 +1035,14 @@
 
   function renderCategories() {
     const limitSet = new Set(store.limits.map((l) => l.categoryId));
+    const q = normalizeSearchText(ui.catSearch);
+    const hasFilter = Boolean(q) || ui.catTypeFilter !== 'ALL';
+    const filtered = store.categories.filter((cat) => {
+      if (ui.catTypeFilter !== 'ALL' && cat.type !== ui.catTypeFilter) return false;
+      if (q && !normalizeSearchText(cat.name).includes(q)) return false;
+      return true;
+    });
+
     return `
       <div class="royal-header">
         <div class="royal-header-inner">
@@ -1031,9 +1058,24 @@
       </div>
 
       <div class="page-body">
-        ${store.categories.map((cat) => {
+        <button type="button" class="btn-yellow" data-nav="new_category">+ Nova categoria</button>
+
+        <input id="cat-search" class="input-control" style="background:#fff" type="search" value="${esc(ui.catSearch)}" placeholder="Buscar categoria pelo nome" />
+
+        <div class="pill-row" role="group" aria-label="Filtrar por tipo de categoria">
+          ${[['ALL', 'Todas'], ['EXPENSE', 'Despesa'], ['INCOME', 'Receita'], ['BOTH', 'Ambas']].map(([k, lbl]) => `
+            <button type="button" class="pill-btn ${ui.catTypeFilter === k ? 'active' : ''}" data-cat-type-filter="${k}">${lbl}</button>
+          `).join('')}
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--text-muted)">
+          <span>${hasFilter ? `Exibindo ${filtered.length} de ${store.categories.length} categorias` : `${store.categories.length} categorias cadastradas`}</span>
+          ${hasFilter ? `<button type="button" id="cat-clear-filters" style="color:var(--royal);font-weight:700;font-size:12px">Limpar filtros</button>` : ''}
+        </div>
+
+        ${filtered.length ? filtered.map((cat) => {
           const count = store.transactions.filter((t) => t.categoryId === cat.id).length;
-          const typeLabel = cat.type === 'EXPENSE' ? 'Despesa' : cat.type === 'INCOME' ? 'Receita' : 'Despesas e receitas';
+          const typeLabel = cat.type === 'EXPENSE' ? 'Despesa' : cat.type === 'INCOME' ? 'Receita' : 'Ambas';
           const parts = [typeLabel];
           if (count > 0) parts.push(`${count} lançamento${count > 1 ? 's' : ''}`);
           if (limitSet.has(cat.id)) parts.push('com limite');
@@ -1050,12 +1092,40 @@
               <button style="color:${count === 0 ? 'var(--red)' : 'var(--border)'};padding:6px" data-del-cat="${cat.id}" aria-label="Excluir ${esc(cat.name)}">🗑</button>
             </div>
           `;
-        }).join('')}
+        }).join('') : `
+          <div class="card" style="text-align:center;padding:28px;display:flex;flex-direction:column;align-items:center;gap:8px">
+            <div style="font-weight:700">Nenhuma categoria encontrada</div>
+            <div class="text-sec" style="font-size:13px">Ajuste a busca ou o filtro de tipo, ou crie uma nova categoria.</div>
+            ${hasFilter ? `<button type="button" class="btn-outline" id="cat-clear-filters-empty" style="margin-top:6px;max-width:200px">Limpar filtros</button>` : ''}
+          </div>
+        `}
+      </div>
+    `;
+  }
 
+  function renderNewCategory() {
+    return `
+      <div class="royal-header">
+        <div class="royal-header-inner">
+          ${logoHtml(17)}
+          <div class="subpage-title-row">
+            <button class="icon-btn-light" data-back="1" aria-label="Voltar para categorias">${svgBack()}</button>
+            <div>
+              <h2 style="font-size:23px">Nova categoria</h2>
+              <p class="header-subtitle">Defina o nome, tipo, ícone e cor para organizar seus lançamentos.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="page-body">
         <form class="card" id="new-cat-form" style="display:flex;flex-direction:column;gap:14px">
-          <h3 style="font-size:16px">Nova categoria</h3>
           ${catFormHtml('newcat', ui.catForm)}
-          <button class="btn-yellow" type="submit">Adicionar categoria</button>
+          ${ui.catFormError ? `<div class="error-banner">${esc(ui.catFormError)}</div>` : ''}
+          <div class="grid-2" style="margin-top:4px">
+            <button type="button" class="btn-outline" data-back="1">Cancelar</button>
+            <button class="btn-yellow" type="submit">Adicionar categoria</button>
+          </div>
         </form>
       </div>
     `;
@@ -1183,8 +1253,8 @@
 
   // --- Shell + Navigation ---
   function render() {
-    const showNav = ['home', 'transactions', 'reports', 'profile', 'limits', 'categories', 'edit_profile', 'install'].includes(ui.route);
-    const activeTab = ['limits', 'categories', 'edit_profile', 'install'].includes(ui.route) ? 'profile' : ui.route;
+    const showNav = ['home', 'transactions', 'reports', 'profile', 'limits', 'categories', 'new_category', 'edit_profile', 'install'].includes(ui.route);
+    const activeTab = ['limits', 'categories', 'new_category', 'edit_profile', 'install'].includes(ui.route) ? 'profile' : ui.route;
 
     let screenHtml = '';
     if (ui.route === 'welcome') screenHtml = renderWelcome();
@@ -1198,6 +1268,7 @@
     else if (ui.route === 'limits') screenHtml = renderLimits();
     else if (ui.route === 'profile') screenHtml = renderProfile();
     else if (ui.route === 'categories') screenHtml = renderCategories();
+    else if (ui.route === 'new_category') screenHtml = renderNewCategory();
     else if (ui.route === 'edit_profile') screenHtml = renderEditProfile();
     else if (ui.route === 'install') screenHtml = renderInstallApp();
 
@@ -1248,7 +1319,8 @@
 
     document.querySelectorAll('[data-back]').forEach((el) => {
       el.addEventListener('click', () => {
-        if (['limits', 'categories', 'edit_profile', 'install'].includes(ui.route)) navigate('profile');
+        if (ui.route === 'new_category') navigate('categories');
+        else if (['limits', 'categories', 'edit_profile', 'install'].includes(ui.route)) navigate('profile');
         else navigate('home');
       });
     });
@@ -1780,7 +1852,34 @@
       });
     }
 
-    // Categories form & edit/delete
+    // Categories filters (list screen)
+    const catSearch = document.getElementById('cat-search');
+    if (catSearch) {
+      catSearch.addEventListener('input', (e) => {
+        ui.catSearch = e.target.value;
+        render();
+        const ref = document.getElementById('cat-search');
+        if (ref) { ref.focus(); ref.setSelectionRange(ref.value.length, ref.value.length); }
+      });
+    }
+    document.querySelectorAll('[data-cat-type-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ui.catTypeFilter = btn.dataset.catTypeFilter;
+        render();
+      });
+    });
+    ['cat-clear-filters', 'cat-clear-filters-empty'].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.addEventListener('click', () => {
+          ui.catSearch = '';
+          ui.catTypeFilter = 'ALL';
+          render();
+        });
+      }
+    });
+
+    // Categories form (dedicated new_category screen) & edit/delete
     const newCatForm = document.getElementById('new-cat-form');
     if (newCatForm) {
       const syncNewCat = () => { ui.catForm.name = document.getElementById('newcat-name').value; };
@@ -1791,12 +1890,24 @@
       newCatForm.addEventListener('submit', (e) => {
         e.preventDefault();
         const name = document.getElementById('newcat-name').value.trim();
-        if (!name) return;
+        if (!name) {
+          ui.catFormError = 'Informe o nome da categoria.';
+          render();
+          return;
+        }
+        const dup = store.categories.some((c) => c.name.trim().toLowerCase() === name.toLowerCase());
+        if (dup) {
+          ui.catForm.name = name;
+          ui.catFormError = 'Já existe uma categoria com esse nome.';
+          render();
+          return;
+        }
         store.categories.push({ id: store.nextCategoryId++, name, type: ui.catForm.type, iconKey: ui.catForm.iconKey, color: ui.catForm.color });
         D.saveStore(store);
-        ui.catForm.name = '';
+        ui.catForm = { name: '', type: 'EXPENSE', iconKey: 'restaurant', color: '#E55353' };
+        ui.catFormError = '';
         showToast('Categoria adicionada.');
-        render();
+        navigate('categories', { resetFilters: true });
       });
     }
     document.querySelectorAll('[data-del-cat]').forEach((btn) => {
