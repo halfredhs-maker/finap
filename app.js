@@ -1,10 +1,23 @@
 // Care Finances Web/PWA — Full SPA Application (All 12 Screens + PWA Install)
 (() => {
   const D = window.CareData;
+  const SB = window.CareSupabase;
   const esc = D.esc;
 
   let store = null;
   let deferredInstallPrompt = null;
+
+  function defaultRecoveryState() {
+    return {
+      step: 1,
+      email: '',
+      lastSentAt: 0,
+      loading: false,
+      verified: false,
+      error: '',
+      info: ''
+    };
+  }
 
   const ui = {
     route: 'welcome',
@@ -21,18 +34,8 @@
     reportDonutCatId: null,
     // Categories form state
     catForm: { name: '', type: 'EXPENSE', iconKey: 'restaurant', color: '#E55353' },
-    // Recovery state (code stored ONLY as salted SHA-256 hash)
-    recovery: {
-      step: 1,
-      email: '',
-      codeHash: null,
-      simulatedCode: null,
-      expiresAt: 0,
-      lastSentAt: 0,
-      attemptsLeft: 5,
-      error: '',
-      info: ''
-    },
+    // Supabase Auth password recovery state
+    recovery: defaultRecoveryState(),
     recoveryTimer: null
   };
 
@@ -96,10 +99,7 @@
       }
     }
     if (route === 'recover' && opts.reset) {
-      ui.recovery = {
-        step: 1, email: '', codeHash: null, simulatedCode: null,
-        expiresAt: 0, lastSentAt: 0, attemptsLeft: 5, error: '', info: ''
-      };
+      ui.recovery = defaultRecoveryState();
     }
     window.scrollTo({ top: 0, behavior: 'instant' });
     render();
@@ -120,17 +120,28 @@
 
   function updateRecoveryTimersInDom() {
     const now = Date.now();
-    const validEl = document.getElementById('rec-valid-timer');
     const resendBtn = document.getElementById('rec-resend-btn');
-    if (validEl) {
-      const rem = Math.max(0, Math.floor((ui.recovery.expiresAt - now) / 1000));
-      validEl.textContent = `Validade: ${String(Math.floor(rem / 60)).padStart(2, '0')}:${String(rem % 60).padStart(2, '0')}`;
-    }
     if (resendBtn) {
       const cool = Math.max(0, 60 - Math.floor((now - ui.recovery.lastSentAt) / 1000));
-      resendBtn.disabled = cool > 0;
+      resendBtn.disabled = ui.recovery.loading || cool > 0;
       resendBtn.textContent = cool > 0 ? `Reenviar em ${cool}s` : 'Reenviar código';
     }
+  }
+
+  async function hydrateUserFromSession(session) {
+    const user = session?.user;
+    if (!user) return;
+    const profile = await SB.fetchProfile(user.id);
+    const metaName = user.user_metadata?.name || user.user_metadata?.full_name || '';
+    const fallbackName = (user.email || '').split('@')[0] || 'Usuário';
+    store.user.id = user.id;
+    store.user.email = profile?.email || user.email || store.user.email;
+    store.user.name = profile?.name || metaName || fallbackName;
+    if (profile?.photo_url) {
+      store.user.photoDataUrl = profile.photo_url;
+    }
+    store.user.isLoggedIn = true;
+    D.saveStore(store);
   }
 
   // --- Shared UI Snippets ---
@@ -233,6 +244,9 @@
 
   // --- Screen 2: Login ---
   function renderLogin() {
+    const prefillEmail = store.user.email && store.user.email !== 'joao.silva@email.com'
+      ? store.user.email
+      : '';
     return `
       <div class="royal-header">
         <div class="royal-header-inner">${logoHtml(21)}</div>
@@ -244,21 +258,20 @@
         </div>
         <div class="field-group">
           <label class="field-label" for="login-email">E-mail</label>
-          <input id="login-email" class="input-control" type="email" value="${esc(store.user.email)}" placeholder="voce@email.com" required />
+          <input id="login-email" class="input-control" type="email" value="${esc(prefillEmail)}" placeholder="voce@email.com" autocomplete="email" required />
         </div>
         <div class="field-group">
           <label class="field-label" for="login-pass">Senha</label>
           <div class="input-wrap">
-            <input id="login-pass" class="input-control with-right-btn" type="password" placeholder="Sua senha (padrão: 123456)" />
+            <input id="login-pass" class="input-control with-right-btn" type="password" placeholder="Sua senha" autocomplete="current-password" required />
             <button type="button" class="input-eye-btn" data-toggle-eye="login-pass" aria-label="Mostrar ou ocultar senha">${svgEye(false)}</button>
           </div>
         </div>
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <span style="font-size:11px;color:var(--text-muted)">Protótipo: senha padrão 123456</span>
+        <div style="display:flex;justify-content:flex-end;align-items:center">
           <button type="button" style="color:var(--royal);font-weight:700;font-size:13px" data-nav="recover-reset">Esqueceu a senha?</button>
         </div>
         <div id="login-err"></div>
-        <button class="btn-yellow" type="submit">Entrar</button>
+        <button class="btn-yellow" id="login-submit-btn" type="submit">Entrar</button>
         <div style="text-align:center;font-size:12px;color:var(--text-muted);margin:6px 0">OU</div>
         <div class="social-row">
           <button type="button" class="social-circle" style="color:#1877F2" data-social="Facebook" aria-label="Entrar com Facebook">f</button>
@@ -302,7 +315,7 @@
           <button type="button" style="color:var(--royal);font-weight:700" data-open-terms="1">Termos de Uso e Política de Privacidade</button>.
         </p>
         <div id="signup-err"></div>
-        <button class="btn-yellow" type="submit">Criar conta</button>
+        <button class="btn-yellow" id="signup-submit-btn" type="submit">Criar conta</button>
         <div style="text-align:center;font-size:12px;color:var(--text-muted);margin:4px 0">OU</div>
         <div class="social-row">
           <button type="button" class="social-circle" style="color:#1877F2" data-social="Facebook" aria-label="Entrar com Facebook">f</button>
@@ -337,10 +350,10 @@
         <form id="rec-step1-form" style="display:flex;flex-direction:column;gap:14px">
           <div class="field-group">
             <label class="field-label" for="rec-email">E-mail</label>
-            <input id="rec-email" class="input-control" type="email" value="${esc(r.email)}" placeholder="voce@email.com" required />
+            <input id="rec-email" class="input-control" type="email" value="${esc(r.email)}" placeholder="voce@email.com" autocomplete="email" required ${r.loading ? 'disabled' : ''} />
           </div>
           ${r.error ? `<div class="error-banner">${esc(r.error)}</div>` : ''}
-          <button class="btn-yellow" type="submit">Enviar código</button>
+          <button class="btn-yellow" type="submit" ${r.loading ? 'disabled' : ''}>${r.loading ? 'Enviando...' : 'Enviar código'}</button>
         </form>
         <div style="text-align:center;font-size:14px;color:var(--text-sec)">
           Lembrou a senha? <button type="button" style="color:var(--royal);font-weight:700" data-nav="login">Voltar para entrar</button>
@@ -348,59 +361,52 @@
       `;
     } else if (r.step === 2) {
       const now = Date.now();
-      const rem = Math.max(0, Math.floor((r.expiresAt - now) / 1000));
       const cool = Math.max(0, 60 - Math.floor((now - r.lastSentAt) / 1000));
       body = `
         <h2 style="font-size:24px">Código de 6 dígitos</h2>
         <p class="text-sec" style="margin:0;font-size:14px">${esc(r.info)}</p>
-        <div class="amber-banner" style="flex-direction:column;align-items:stretch;gap:6px;padding:14px">
-          <div style="font-weight:700;font-size:13px">E-mail simulado do protótipo</div>
-          <div style="font-size:12px;color:var(--text-sec)">Para ${esc(r.email)} — salvo apenas como hash SHA-256:</div>
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-top:4px">
-            <span class="display-font" style="font-size:26px;font-weight:800;letter-spacing:6px;color:var(--royal)">${esc(r.simulatedCode || '')}</span>
-            <button type="button" id="rec-fill-code" style="color:var(--royal);font-weight:700;font-size:13px">Preencher</button>
+        <div class="amber-banner" style="flex-direction:column;align-items:stretch;gap:4px;padding:12px 14px">
+          <div style="font-weight:700;font-size:13px">Verifique sua caixa de entrada</div>
+          <div style="font-size:12px;color:var(--text-sec);line-height:1.45">
+            Enviado para <b>${esc(r.email)}</b>. Informe o código de 6 dígitos abaixo ou clique diretamente no link de recuperação do e-mail (confira também a pasta de spam).
           </div>
         </div>
         <form id="rec-step2-form" style="display:flex;flex-direction:column;gap:12px">
           <div class="field-group">
             <label class="field-label" for="rec-code">Digite o código recebido</label>
-            <input id="rec-code" class="input-control" inputmode="numeric" maxlength="6" placeholder="000000" required />
-          </div>
-          <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-sec)">
-            <span id="rec-valid-timer">Validade: ${String(Math.floor(rem / 60)).padStart(2, '0')}:${String(rem % 60).padStart(2, '0')}</span>
-            <span>Tentativas restantes: ${r.attemptsLeft}/5</span>
+            <input id="rec-code" class="input-control" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required ${r.loading ? 'disabled' : ''} />
           </div>
           ${r.error ? `<div class="error-banner">${esc(r.error)}</div>` : ''}
-          <button class="btn-yellow" type="submit" ${r.attemptsLeft <= 0 ? 'disabled' : ''}>Verificar código</button>
+          <button class="btn-yellow" type="submit" ${r.loading ? 'disabled' : ''}>${r.loading ? 'Verificando...' : 'Verificar código'}</button>
         </form>
         <div style="display:flex;justify-content:space-between;align-items:center">
-          <button type="button" id="rec-resend-btn" ${cool > 0 ? 'disabled' : ''} style="color:var(--royal);font-weight:700;font-size:13px">
+          <button type="button" id="rec-resend-btn" ${r.loading || cool > 0 ? 'disabled' : ''} style="color:var(--royal);font-weight:700;font-size:13px">
             ${cool > 0 ? `Reenviar em ${cool}s` : 'Reenviar código'}
           </button>
-          <button type="button" id="rec-other-email" style="color:var(--text-sec);font-weight:600;font-size:13px">Usar outro e-mail</button>
+          <button type="button" id="rec-other-email" style="color:var(--text-sec);font-weight:600;font-size:13px" ${r.loading ? 'disabled' : ''}>Usar outro e-mail</button>
         </div>
       `;
     } else if (r.step === 3) {
       body = `
         <h2 style="font-size:24px">Nova senha</h2>
-        <p class="text-sec" style="margin:0;font-size:14px">Exige no mínimo 6 caracteres. A nova senha é salva apenas como hash e também atualiza o Perfil.</p>
+        <p class="text-sec" style="margin:0;font-size:14px">Escolha uma nova senha com no mínimo 6 caracteres${r.email ? ` para <b>${esc(r.email)}</b>` : ''}.</p>
         <form id="rec-step3-form" style="display:flex;flex-direction:column;gap:14px">
           <div class="field-group">
             <label class="field-label" for="rec-new-pass">Nova senha</label>
             <div class="input-wrap">
-              <input id="rec-new-pass" class="input-control with-right-btn" type="password" placeholder="Pelo menos 6 caracteres" required />
+              <input id="rec-new-pass" class="input-control with-right-btn" type="password" placeholder="Pelo menos 6 caracteres" autocomplete="new-password" minlength="6" required ${r.loading ? 'disabled' : ''} />
               <button type="button" class="input-eye-btn" data-toggle-eye="rec-new-pass">${svgEye(false)}</button>
             </div>
           </div>
           <div class="field-group">
             <label class="field-label" for="rec-conf-pass">Confirmar nova senha</label>
             <div class="input-wrap">
-              <input id="rec-conf-pass" class="input-control with-right-btn" type="password" placeholder="Repita a nova senha" required />
+              <input id="rec-conf-pass" class="input-control with-right-btn" type="password" placeholder="Repita a nova senha" autocomplete="new-password" minlength="6" required ${r.loading ? 'disabled' : ''} />
               <button type="button" class="input-eye-btn" data-toggle-eye="rec-conf-pass">${svgEye(false)}</button>
             </div>
           </div>
           ${r.error ? `<div class="error-banner">${esc(r.error)}</div>` : ''}
-          <button class="btn-yellow" type="submit">Redefinir senha</button>
+          <button class="btn-yellow" type="submit" ${r.loading ? 'disabled' : ''}>${r.loading ? 'Salvando...' : 'Redefinir senha'}</button>
         </form>
       `;
     } else {
@@ -408,7 +414,7 @@
         <div style="text-align:center;padding:24px 0;display:flex;flex-direction:column;align-items:center;gap:14px">
           <div style="width:74px;height:74px;border-radius:999px;background:var(--green-soft);color:var(--green);display:flex;align-items:center;justify-content:center;font-size:36px;font-weight:800">✓</div>
           <h2 style="font-size:24px">Senha redefinida!</h2>
-          <p class="text-sec" style="margin:0;font-size:14px">Sua nova senha foi salva com hash criptográfico e já está ativa para entrar e em Editar meus dados.</p>
+          <p class="text-sec" style="margin:0;font-size:14px">Sua nova senha foi salva com segurança no Supabase Auth e já está ativa para entrar na sua conta.</p>
           <button class="btn-yellow" data-nav="login" style="margin-top:8px">Voltar para entrar</button>
         </div>
       `;
@@ -1107,7 +1113,7 @@
 
         <form class="card" id="change-pass-form" style="display:flex;flex-direction:column;gap:12px">
           <div style="font-weight:700;font-size:14px">Alterar senha</div>
-          <div class="text-sec" style="font-size:12px">Nesta proposta, a senha atual padrão é 123456. A nova senha é guardada com hash — nunca em texto puro.</div>
+          <div class="text-sec" style="font-size:12px">Confirme sua senha atual para definir uma nova senha na sua conta.</div>
           <div class="field-group">
             <label class="field-label" for="cp-curr">Senha atual</label>
             <div class="input-wrap">
@@ -1272,10 +1278,7 @@
 
     document.querySelectorAll('[data-social]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        store.user.isLoggedIn = true;
-        D.saveStore(store);
-        showToast(`Entrada simulada via ${btn.dataset.social}`);
-        navigate('home');
+        showToast(`Login com ${btn.dataset.social} ainda não está configurado no Supabase Auth.`);
       });
     });
 
@@ -1284,7 +1287,7 @@
         openModal(`
           <h3>Termos de Uso e Privacidade</h3>
           <p class="text-sec" style="font-size:13px;line-height:1.5;margin:0">
-            No protótipo Care Finances, todos os seus dados permanecem salvos localmente no navegador. Senhas e códigos de recuperação são armazenados exclusivamente como hash criptográfico SHA-256 com salt.
+            Sua autenticação e recuperação de senha são gerenciadas com segurança pelo Supabase Auth, com senhas protegidas por hash criptográfico no servidor.
           </p>
           <button class="btn-royal" id="modal-ok">Entendi</button>
         `);
@@ -1292,7 +1295,7 @@
       });
     });
 
-    // Login form
+    // Login form (Supabase Auth)
     const loginForm = document.getElementById('login-form');
     if (loginForm) {
       loginForm.addEventListener('submit', async (e) => {
@@ -1300,27 +1303,38 @@
         const email = document.getElementById('login-email').value.trim();
         const pass = document.getElementById('login-pass').value;
         const err = document.getElementById('login-err');
-        const effectivePass = !pass && email.toLowerCase() === store.user.email.toLowerCase() ? '123456' : pass;
-        if (email.toLowerCase() === store.user.email.toLowerCase()) {
-          const ok = await D.verifySecret(effectivePass, store.user.passwordHash);
-          if (!ok) {
-            err.innerHTML = `<div class="error-banner">E-mail ou senha incorretos.</div>`;
+        const btn = document.getElementById('login-submit-btn');
+        err.innerHTML = '';
+        if (!email.includes('@')) {
+          err.innerHTML = `<div class="error-banner">Informe um e-mail válido.</div>`;
+          return;
+        }
+        if (!pass) {
+          err.innerHTML = `<div class="error-banner">Informe sua senha.</div>`;
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = 'Entrando...';
+        try {
+          const { data, error } = await SB.signIn(email, pass);
+          if (error) {
+            err.innerHTML = `<div class="error-banner">${esc(error)}</div>`;
             return;
           }
-        } else if (effectivePass.length < 6) {
-          err.innerHTML = `<div class="error-banner">A senha deve ter pelo menos 6 caracteres.</div>`;
-          return;
-        } else {
-          store.user.email = email;
-          store.user.passwordHash = await D.hashSecret(effectivePass);
+          await hydrateUserFromSession(data.session);
+          navigate('home');
+        } catch (ex) {
+          err.innerHTML = `<div class="error-banner">${esc(ex.message || 'Erro ao entrar.')}</div>`;
+        } finally {
+          if (document.body.contains(btn)) {
+            btn.disabled = false;
+            btn.textContent = 'Entrar';
+          }
         }
-        store.user.isLoggedIn = true;
-        D.saveStore(store);
-        navigate('home');
       });
     }
 
-    // Signup form
+    // Signup form (Supabase Auth)
     const signupForm = document.getElementById('signup-form');
     if (signupForm) {
       signupForm.addEventListener('submit', async (e) => {
@@ -1329,70 +1343,119 @@
         const email = document.getElementById('su-email').value.trim();
         const pass = document.getElementById('su-pass').value;
         const err = document.getElementById('signup-err');
+        const btn = document.getElementById('signup-submit-btn');
+        err.innerHTML = '';
         if (name.length < 2) { err.innerHTML = `<div class="error-banner">Informe seu nome.</div>`; return; }
         if (!email.includes('@')) { err.innerHTML = `<div class="error-banner">Informe um e-mail válido.</div>`; return; }
         if (pass.length < 6) { err.innerHTML = `<div class="error-banner">A senha deve ter no mínimo 6 caracteres.</div>`; return; }
-        store.user.name = name;
-        store.user.email = email;
-        store.user.passwordHash = await D.hashSecret(pass);
-        store.user.isLoggedIn = true;
-        D.saveStore(store);
-        navigate('home');
+        btn.disabled = true;
+        btn.textContent = 'Criando conta...';
+        try {
+          const { data, error } = await SB.signUp(name, email, pass);
+          if (error) {
+            err.innerHTML = `<div class="error-banner">${esc(error)}</div>`;
+            return;
+          }
+          store.user.name = name;
+          store.user.email = email;
+          D.saveStore(store);
+          if (data?.session) {
+            await hydrateUserFromSession(data.session);
+            showToast('Conta criada com sucesso!');
+            navigate('home');
+          } else {
+            err.innerHTML = `<div class="success-banner">Conta criada! Enviamos um e-mail de confirmação para ${esc(email)}. Confirme sua conta e faça login.</div>`;
+          }
+        } catch (ex) {
+          err.innerHTML = `<div class="error-banner">${esc(ex.message || 'Erro ao criar conta.')}</div>`;
+        } finally {
+          if (document.body.contains(btn)) {
+            btn.disabled = false;
+            btn.textContent = 'Criar conta';
+          }
+        }
       });
     }
 
-    // Recovery forms
+    // Recovery forms (Supabase Auth: resetPasswordForEmail -> verifyOtp('recovery') -> updateUser)
     const rec1 = document.getElementById('rec-step1-form');
     if (rec1) {
       rec1.addEventListener('submit', async (e) => {
         e.preventDefault();
         const email = document.getElementById('rec-email').value.trim();
-        if (!email.includes('@')) { ui.recovery.error = 'Informe um e-mail válido.'; render(); return; }
-        const code = D.generateSixDigitCode();
-        const now = Date.now();
-        ui.recovery = {
-          step: 2,
-          email,
-          codeHash: await D.hashSecret(code),
-          simulatedCode: code,
-          expiresAt: now + 10 * 60 * 1000,
-          lastSentAt: now,
-          attemptsLeft: 5,
-          error: '',
-          info: 'Se este e-mail estiver cadastrado, enviamos um código de 6 dígitos válido por 10 minutos.'
-        };
+        if (!email.includes('@')) {
+          ui.recovery.error = 'Informe um e-mail válido.';
+          render();
+          return;
+        }
+        ui.recovery.email = email;
+        ui.recovery.loading = true;
+        ui.recovery.error = '';
         render();
-        startRecoveryTick();
+        try {
+          const { error } = await SB.sendRecoveryCode(email);
+          if (error) {
+            ui.recovery.loading = false;
+            ui.recovery.error = error;
+            render();
+            return;
+          }
+          ui.recovery = {
+            step: 2,
+            email,
+            lastSentAt: Date.now(),
+            loading: false,
+            verified: false,
+            error: '',
+            info: 'Se este e-mail estiver cadastrado, enviamos as instruções de recuperação.'
+          };
+          render();
+          startRecoveryTick();
+        } catch (ex) {
+          ui.recovery.loading = false;
+          ui.recovery.error = ex.message || 'Não foi possível enviar o e-mail de recuperação.';
+          render();
+        }
       });
     }
-    const fillCodeBtn = document.getElementById('rec-fill-code');
-    if (fillCodeBtn) {
-      fillCodeBtn.addEventListener('click', () => {
-        const inp = document.getElementById('rec-code');
-        if (inp) inp.value = ui.recovery.simulatedCode || '';
+    const recCodeInput = document.getElementById('rec-code');
+    if (recCodeInput) {
+      recCodeInput.addEventListener('input', (e) => {
+        const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+        if (e.target.value !== digits) e.target.value = digits;
       });
     }
     const rec2 = document.getElementById('rec-step2-form');
     if (rec2) {
       rec2.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const code = document.getElementById('rec-code').value.trim();
-        if (Date.now() > ui.recovery.expiresAt) {
-          ui.recovery.error = 'Código expirado. Reenvie um novo código.'; render(); return;
+        const code = (document.getElementById('rec-code')?.value || '').replace(/\D/g, '').trim();
+        if (code.length !== 6) {
+          ui.recovery.error = 'Digite o código numérico de 6 dígitos.';
+          render();
+          startRecoveryTick();
+          return;
         }
-        if (ui.recovery.attemptsLeft <= 0) {
-          ui.recovery.error = 'Limite de 5 tentativas atingido.'; render(); return;
-        }
-        const ok = await D.verifySecret(code, ui.recovery.codeHash);
-        if (ok) {
+        ui.recovery.loading = true;
+        ui.recovery.error = '';
+        render();
+        try {
+          const { error } = await SB.verifyRecoveryCode(ui.recovery.email, code);
+          if (error) {
+            ui.recovery.loading = false;
+            ui.recovery.error = error;
+            render();
+            startRecoveryTick();
+            return;
+          }
           ui.recovery.step = 3;
+          ui.recovery.loading = false;
+          ui.recovery.verified = true;
           ui.recovery.error = '';
           render();
-        } else {
-          ui.recovery.attemptsLeft -= 1;
-          ui.recovery.error = ui.recovery.attemptsLeft > 0
-            ? `Código incorreto. Tentativas restantes: ${ui.recovery.attemptsLeft}.`
-            : 'Limite de 5 tentativas atingido. Solicite um novo código.';
+        } catch (ex) {
+          ui.recovery.loading = false;
+          ui.recovery.error = ex.message || 'Erro ao verificar código.';
           render();
           startRecoveryTick();
         }
@@ -1401,23 +1464,38 @@
     const resendBtn = document.getElementById('rec-resend-btn');
     if (resendBtn) {
       resendBtn.addEventListener('click', async () => {
-        const code = D.generateSixDigitCode();
-        const now = Date.now();
-        ui.recovery.codeHash = await D.hashSecret(code);
-        ui.recovery.simulatedCode = code;
-        ui.recovery.expiresAt = now + 10 * 60 * 1000;
-        ui.recovery.lastSentAt = now;
-        ui.recovery.attemptsLeft = 5;
+        const cool = Math.max(0, 60 - Math.floor((Date.now() - ui.recovery.lastSentAt) / 1000));
+        if (cool > 0 || ui.recovery.loading) return;
+        ui.recovery.loading = true;
         ui.recovery.error = '';
-        ui.recovery.info = 'Novo código enviado! Válido por 10 minutos.';
         render();
-        startRecoveryTick();
+        try {
+          const { error } = await SB.sendRecoveryCode(ui.recovery.email);
+          ui.recovery.loading = false;
+          if (error) {
+            ui.recovery.error = error;
+          } else {
+            ui.recovery.lastSentAt = Date.now();
+            ui.recovery.info = 'Novo e-mail de recuperação enviado! Confira sua caixa de entrada e spam.';
+            showToast('Código reenviado.');
+          }
+          render();
+          startRecoveryTick();
+        } catch (ex) {
+          ui.recovery.loading = false;
+          ui.recovery.error = ex.message || 'Erro ao reenviar código.';
+          render();
+          startRecoveryTick();
+        }
       });
     }
     const otherEmailBtn = document.getElementById('rec-other-email');
     if (otherEmailBtn) {
       otherEmailBtn.addEventListener('click', () => {
-        ui.recovery.step = 1; ui.recovery.error = ''; render();
+        ui.recovery.step = 1;
+        ui.recovery.error = '';
+        ui.recovery.loading = false;
+        render();
       });
     }
     const rec3 = document.getElementById('rec-step3-form');
@@ -1428,12 +1506,42 @@
         const p2 = document.getElementById('rec-conf-pass').value;
         if (p1.length < 6) { ui.recovery.error = 'A nova senha deve ter no mínimo 6 caracteres.'; render(); return; }
         if (p1 !== p2) { ui.recovery.error = 'As senhas não conferem.'; render(); return; }
-        store.user.passwordHash = await D.hashSecret(p1);
-        D.saveStore(store);
-        ui.recovery.step = 4;
-        ui.recovery.simulatedCode = null;
-        ui.recovery.codeHash = null;
+        ui.recovery.loading = true;
+        ui.recovery.error = '';
         render();
+        try {
+          const session = await SB.getSession();
+          if (!session) {
+            ui.recovery.step = 1;
+            ui.recovery.loading = false;
+            ui.recovery.verified = false;
+            ui.recovery.error = 'Sessão de recuperação expirada. Solicite um novo código.';
+            render();
+            return;
+          }
+          const { error } = await SB.updatePassword(p1);
+          if (error) {
+            ui.recovery.loading = false;
+            ui.recovery.error = error;
+            render();
+            return;
+          }
+          if (ui.recovery.email) {
+            store.user.email = ui.recovery.email;
+          }
+          store.user.isLoggedIn = false;
+          D.saveStore(store);
+          await SB.signOut();
+          ui.recovery = {
+            ...defaultRecoveryState(),
+            step: 4
+          };
+          render();
+        } catch (ex) {
+          ui.recovery.loading = false;
+          ui.recovery.error = ex.message || 'Não foi possível redefinir a senha.';
+          render();
+        }
       });
     }
 
@@ -1664,7 +1772,8 @@
     }
     const signoutBtn = document.getElementById('signout-btn');
     if (signoutBtn) {
-      signoutBtn.addEventListener('click', () => {
+      signoutBtn.addEventListener('click', async () => {
+        await SB.signOut();
         store.user.isLoggedIn = false;
         D.saveStore(store);
         navigate('welcome');
@@ -1787,13 +1896,32 @@
     }
     const editIdForm = document.getElementById('edit-identity-form');
     if (editIdForm) {
-      editIdForm.addEventListener('submit', (e) => {
+      editIdForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         const name = document.getElementById('ep-name').value.trim();
         const email = document.getElementById('ep-email').value.trim();
         const err = document.getElementById('ep-id-err');
+        err.innerHTML = '';
         if (name.length < 2) { err.innerHTML = `<div class="error-banner">Informe um nome válido.</div>`; return; }
         if (!email.includes('@')) { err.innerHTML = `<div class="error-banner">Informe um e-mail válido.</div>`; return; }
+        const session = await SB.getSession();
+        if (session?.user) {
+          const { emailChangePending, error } = await SB.updateProfileIdentity(session.user.id, {
+            name,
+            email,
+            currentEmail: session.user.email
+          });
+          if (error) {
+            err.innerHTML = `<div class="error-banner">${esc(error)}</div>`;
+            return;
+          }
+          store.user.name = name;
+          if (!emailChangePending) store.user.email = email;
+          D.saveStore(store);
+          showToast(emailChangePending ? 'Nome salvo! Confirme o novo e-mail na sua caixa de entrada.' : 'Dados atualizados.');
+          render();
+          return;
+        }
         store.user.name = name;
         store.user.email = email;
         D.saveStore(store);
@@ -1809,13 +1937,20 @@
         const np = document.getElementById('cp-new').value;
         const cp = document.getElementById('cp-conf').value;
         const err = document.getElementById('cp-err');
-        const ok = await D.verifySecret(curr, store.user.passwordHash);
-        if (!ok) { err.innerHTML = `<div class="error-banner">A senha atual está incorreta.</div>`; return; }
+        err.innerHTML = '';
         if (np.length < 6) { err.innerHTML = `<div class="error-banner">A nova senha precisa ter pelo menos 6 caracteres.</div>`; return; }
         if (np !== cp) { err.innerHTML = `<div class="error-banner">A confirmação da nova senha não confere.</div>`; return; }
-        store.user.passwordHash = await D.hashSecret(np);
-        D.saveStore(store);
-        showToast('Senha alterada e protegida com hash.');
+        const session = await SB.getSession();
+        if (!session?.user?.email) {
+          err.innerHTML = `<div class="error-banner">Sessão expirada. Faça login novamente.</div>`;
+          return;
+        }
+        const { error } = await SB.changePassword(session.user.email, curr, np);
+        if (error) {
+          err.innerHTML = `<div class="error-banner">${esc(error)}</div>`;
+          return;
+        }
+        showToast('Senha alterada com sucesso.');
         render();
       });
     }
@@ -1832,10 +1967,104 @@
     }
   }
 
-  // Bootstrap
+  function cleanAuthUrlParams() {
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState(null, document.title, window.location.pathname);
+    }
+  }
+
+  // Bootstrap (Supabase Auth session + Password Recovery link/event detection)
   (async () => {
     store = await D.loadStore();
-    ui.route = store.user.isLoggedIn ? 'home' : 'welcome';
+
+    const searchParams = new URLSearchParams(window.location.search);
+    const hashRaw = window.location.hash ? window.location.hash.slice(1) : '';
+    const hashParams = new URLSearchParams(hashRaw);
+
+    const urlError = hashParams.get('error') || searchParams.get('error');
+    const urlErrorCode = hashParams.get('error_code') || searchParams.get('error_code');
+    const urlTokenHash = searchParams.get('token_hash');
+    const urlType = searchParams.get('type') || hashParams.get('type');
+    const isRecoveryLink = urlType === 'recovery';
+
+    // Subscribe to Supabase Auth events (handles implicit recovery links firing PASSWORD_RECOVERY)
+    SB.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        cleanAuthUrlParams();
+        ui.recovery = {
+          ...defaultRecoveryState(),
+          step: 3,
+          email: session?.user?.email || ui.recovery.email,
+          verified: true
+        };
+        navigate('recover');
+      }
+    });
+
+    // Case 1: Redirected back with an expired/invalid recovery link error
+    if (urlError || urlErrorCode) {
+      cleanAuthUrlParams();
+      ui.recovery = {
+        ...defaultRecoveryState(),
+        step: 1,
+        error: urlErrorCode === 'otp_expired'
+          ? 'O link de recuperação expirou ou já foi utilizado. Solicite um novo código.'
+          : 'Não foi possível validar o link de recuperação. Solicite um novo código.'
+      };
+      ui.route = 'recover';
+      render();
+      return;
+    }
+
+    // Case 2: Redirected back via PKCE token_hash recovery link (?token_hash=...&type=recovery)
+    if (urlTokenHash && isRecoveryLink) {
+      cleanAuthUrlParams();
+      const { data, error } = await SB.verifyRecoveryTokenHash(urlTokenHash);
+      if (error || !data?.session) {
+        ui.recovery = {
+          ...defaultRecoveryState(),
+          step: 1,
+          error: error || 'Link de recuperação inválido ou expirado. Solicite um novo código.'
+        };
+      } else {
+        ui.recovery = {
+          ...defaultRecoveryState(),
+          step: 3,
+          email: data.user?.email || '',
+          verified: true
+        };
+      }
+      ui.route = 'recover';
+      render();
+      return;
+    }
+
+    // Case 3: Implicit recovery link (#access_token=...&type=recovery)
+    const session = await SB.getSession();
+    if (isRecoveryLink && session) {
+      cleanAuthUrlParams();
+      ui.recovery = {
+        ...defaultRecoveryState(),
+        step: 3,
+        email: session.user?.email || '',
+        verified: true
+      };
+      ui.route = 'recover';
+      render();
+      return;
+    }
+
+    // Case 4: Normal authenticated session
+    if (session && ui.route !== 'recover') {
+      await hydrateUserFromSession(session);
+      ui.route = 'home';
+      render();
+      return;
+    }
+
+    store.user.isLoggedIn = false;
+    D.saveStore(store);
+    ui.route = 'welcome';
     render();
   })();
 })();

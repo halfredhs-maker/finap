@@ -595,6 +595,15 @@ button { cursor: pointer; border: none; background: transparent; }
   align-items: center;
   gap: 8px;
 }
+.success-banner {
+  background: var(--green-soft);
+  border: 1px solid rgba(22, 163, 74, 0.35);
+  color: var(--green);
+  padding: 10px 14px;
+  border-radius: 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
 .social-row {
   display: flex;
   justify-content: center;
