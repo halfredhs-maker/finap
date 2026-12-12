@@ -606,6 +606,38 @@ button { cursor: pointer; border: none; background: transparent; }
   font-size: 13px;
   font-weight: 600;
 }
+.version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+}
+.app-version-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 4px 0 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.app-version-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--royal);
+  font-weight: 700;
+  font-size: 12px;
+}
 .social-row {
   display: flex;
   justify-content: center;

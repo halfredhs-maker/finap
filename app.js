@@ -4,6 +4,9 @@
   const SB = window.CareSupabase;
   const esc = D.esc;
 
+  const APP_VERSION = 'v1.1.0';
+  const APP_BUILD_DATE = '2026-12-11';
+
   let store = null;
   let deferredInstallPrompt = null;
 
@@ -961,7 +964,10 @@
     return `
       <div class="royal-header">
         <div class="royal-header-inner">
-          ${logoHtml(17)}
+          <div class="header-top-row">
+            ${logoHtml(17)}
+            <span class="version-badge" aria-label="Versão do aplicativo ${esc(APP_VERSION)}">${esc(APP_VERSION)}</span>
+          </div>
           <div style="display:flex;align-items:center;gap:14px;margin-top:16px">
             ${avatarHtml(56)}
             <div>
@@ -1001,6 +1007,11 @@
         </div>
 
         <button class="btn-outline-red" id="signout-btn">Sair</button>
+
+        <div class="app-version-footer">
+          <span class="app-version-pill">Versão ${esc(APP_VERSION)}</span>
+          <span>Build ${esc(APP_BUILD_DATE)}</span>
+        </div>
       </div>
     `;
   }
