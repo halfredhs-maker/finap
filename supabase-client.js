@@ -116,6 +116,8 @@ window.CareSupabase = (() => {
       type: row.type,
       iconKey: row.icon_key || 'category',
       color: row.color || '#64748B',
+      description: row.description || '',
+      isActive: row.is_active !== false,
       sortOrder: Number(row.sort_order ?? 0)
     };
   }
@@ -320,18 +322,20 @@ window.CareSupabase = (() => {
 
   // --- Categories CRUD ---
 
+  const CATEGORY_SELECT = 'id, name, type, icon_key, color, description, is_active, sort_order';
+
   async function fetchCategories() {
     const sb = requireClient();
     const { data, error } = await sb
       .from('categories')
-      .select('id, name, type, icon_key, color, sort_order')
+      .select(CATEGORY_SELECT)
       .order('sort_order', { ascending: true })
       .order('id', { ascending: true });
     if (error) return { data: null, error: translateDbError(error) };
     return { data: (data || []).map(mapCategoryRow), error: null };
   }
 
-  async function createCategory(userId, { name, type, iconKey, color, sortOrder = 0 }) {
+  async function createCategory(userId, { name, type, iconKey, color, description = '', isActive = true, sortOrder = 0 }) {
     const sb = requireClient();
     const { data, error } = await sb
       .from('categories')
@@ -341,26 +345,43 @@ window.CareSupabase = (() => {
         type,
         icon_key: iconKey,
         color,
+        description: String(description || '').trim(),
+        is_active: isActive !== false,
         sort_order: sortOrder
       })
-      .select('id, name, type, icon_key, color, sort_order')
+      .select(CATEGORY_SELECT)
       .single();
     if (error) return { data: null, error: translateDbError(error) };
     return { data: mapCategoryRow(data), error: null };
   }
 
-  async function updateCategory(id, { name, type, iconKey, color }) {
+  async function updateCategory(id, { name, type, iconKey, color, description, isActive }) {
+    const sb = requireClient();
+    const patch = {
+      name,
+      type,
+      icon_key: iconKey,
+      color
+    };
+    if (description !== undefined) patch.description = String(description || '').trim();
+    if (isActive !== undefined) patch.is_active = Boolean(isActive);
+    const { data, error } = await sb
+      .from('categories')
+      .update(patch)
+      .eq('id', id)
+      .select(CATEGORY_SELECT)
+      .single();
+    if (error) return { data: null, error: translateDbError(error) };
+    return { data: mapCategoryRow(data), error: null };
+  }
+
+  async function setCategoryActive(id, isActive) {
     const sb = requireClient();
     const { data, error } = await sb
       .from('categories')
-      .update({
-        name,
-        type,
-        icon_key: iconKey,
-        color
-      })
+      .update({ is_active: Boolean(isActive) })
       .eq('id', id)
-      .select('id, name, type, icon_key, color, sort_order')
+      .select(CATEGORY_SELECT)
       .single();
     if (error) return { data: null, error: translateDbError(error) };
     return { data: mapCategoryRow(data), error: null };
@@ -527,6 +548,7 @@ window.CareSupabase = (() => {
     fetchCategories,
     createCategory,
     updateCategory,
+    setCategoryActive,
     deleteCategory,
     fetchTransactions,
     createTransactions,

@@ -4,8 +4,17 @@
   const SB = window.CareSupabase;
   const esc = D.esc;
 
-  const APP_VERSION = 'v1.1.0';
-  const APP_BUILD_DATE = '2026-12-11';
+  const APP_VERSION = 'v1.2.0';
+  const APP_BUILD_DATE = '2026-12-13';
+  const WEBPC_STORAGE_KEY = 'care_finances_webpc_v1';
+
+  function loadWebPcPreference() {
+    try {
+      return localStorage.getItem(WEBPC_STORAGE_KEY) === 'true';
+    } catch (_) {
+      return false;
+    }
+  }
 
   let store = null;
   let deferredInstallPrompt = null;
@@ -25,6 +34,7 @@
   const nowInit = new Date();
   const ui = {
     route: 'welcome',
+    fullLayoutWebPc: loadWebPcPreference(),
     selectedMonth: { year: nowInit.getFullYear(), month: nowInit.getMonth() + 1 },
     // Transactions filters
     txSearch: '',
@@ -71,10 +81,53 @@
     document.getElementById('modal-root').innerHTML = '';
   }
 
+  function setFullLayoutWebPc(enabled) {
+    ui.fullLayoutWebPc = Boolean(enabled);
+    try {
+      localStorage.setItem(WEBPC_STORAGE_KEY, ui.fullLayoutWebPc ? 'true' : 'false');
+    } catch (_) {}
+    if (!ui.fullLayoutWebPc) {
+      if (ui.route === 'calendar') ui.route = 'home';
+      else if (ui.route === 'edit_category') ui.route = 'categories';
+    }
+    showToast(ui.fullLayoutWebPc ? 'Modo Full Layout WebPC ativado.' : 'Modo WebApp celular ativado.');
+    render();
+  }
+
+  function buildWebPcContext() {
+    return {
+      D,
+      SB,
+      store,
+      ui,
+      APP_VERSION,
+      APP_BUILD_DATE,
+      deferredInstallPrompt,
+      clearInstallPrompt: () => { deferredInstallPrompt = null; },
+      esc,
+      logoHtml,
+      avatarHtml,
+      catById,
+      normalizeSearchText,
+      navigate,
+      render,
+      showToast,
+      openModal,
+      closeModal,
+      getActiveUserId,
+      hydrateUserFromSession,
+      setFullLayoutWebPc
+    };
+  }
+
   function navigate(route, opts = {}) {
     if (ui.recoveryTimer) {
       clearInterval(ui.recoveryTimer);
       ui.recoveryTimer = null;
+    }
+    if (route === 'add_tx' && ui.fullLayoutWebPc && window.CareWebPC) {
+      window.CareWebPC.openTxModal(buildWebPcContext(), { txId: opts.txId ?? null });
+      return;
     }
     ui.route = route;
     if (route === 'add_tx') {
@@ -999,6 +1052,21 @@
         </div>
 
         <div class="card" style="display:flex;flex-direction:column;gap:10px">
+          <div class="cf-switch-row">
+            <div>
+              <div style="font-weight:700;font-size:14px">Full Layout WebPC</div>
+              <div class="text-sec" style="font-size:12px;line-height:1.4;margin-top:2px">
+                Ativa o layout completo para computador (sidebar, tabelas, calendário e relatórios).
+              </div>
+            </div>
+            <label class="cf-switch" aria-label="Ativar Full Layout WebPC">
+              <input type="checkbox" id="full-layout-webpc-toggle" ${ui.fullLayoutWebPc ? 'checked' : ''} />
+              <span class="cf-switch-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card" style="display:flex;flex-direction:column;gap:10px">
           <div style="font-weight:700;font-size:14px">Sincronização na nuvem</div>
           <div class="text-sec" style="font-size:12px;line-height:1.45">
             Seu perfil, categorias, transações e limites são salvos automaticamente no Supabase.
@@ -1292,6 +1360,17 @@
 
   // --- Shell + Navigation ---
   function render() {
+    const authRoutes = ['welcome', 'login', 'signup', 'recover'];
+    const useWebPc = ui.fullLayoutWebPc && !authRoutes.includes(ui.route) && Boolean(window.CareWebPC);
+    document.body.classList.toggle('layout-webpc', useWebPc);
+
+    if (useWebPc) {
+      const ctx = buildWebPcContext();
+      document.getElementById('app').innerHTML = window.CareWebPC.renderShell(ctx);
+      window.CareWebPC.bindEvents(ctx);
+      return;
+    }
+
     const showNav = ['home', 'transactions', 'reports', 'profile', 'limits', 'categories', 'new_category', 'edit_profile', 'install'].includes(ui.route);
     const activeTab = ['limits', 'categories', 'new_category', 'edit_profile', 'install'].includes(ui.route) ? 'profile' : ui.route;
 
@@ -1918,6 +1997,12 @@
     });
 
     // Profile actions
+    const webpcToggle = document.getElementById('full-layout-webpc-toggle');
+    if (webpcToggle) {
+      webpcToggle.addEventListener('change', (e) => {
+        setFullLayoutWebPc(e.target.checked);
+      });
+    }
     const syncCloudBtn = document.getElementById('sync-cloud-btn');
     if (syncCloudBtn) {
       syncCloudBtn.addEventListener('click', async () => {
