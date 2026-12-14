@@ -34,8 +34,35 @@ window.CareWebPC = (() => {
       isActive: true,
       error: '',
       saving: false
+    },
+
+    // Notifications, Sticky Notes, Tasks & Reminders Drawer state
+    notifTab: 'ALL', // 'ALL' | 'OPEN' | 'ALERTS' | 'NOTES' | 'DONE'
+    notifSearch: '',
+    notifComposerOpen: false,
+    notifEditId: null,
+    notifForm: {
+      kind: 'NOTE',
+      title: '',
+      content: '',
+      color: 'yellow',
+      dueDate: '',
+      saving: false,
+      error: ''
     }
   };
+
+  const NOTE_COLORS = [
+    { key: 'yellow', label: 'Amarelo', dot: '#EAB308' },
+    { key: 'pink', label: 'Rosa', dot: '#EC4899' },
+    { key: 'green', label: 'Verde', dot: '#22C55E' },
+    { key: 'blue', label: 'Azul', dot: '#3B82F6' },
+    { key: 'purple', label: 'Roxo', dot: '#A855F7' },
+    { key: 'orange', label: 'Laranja', dot: '#F97316' },
+    { key: 'red', label: 'Vermelho', dot: '#EF4444' }
+  ];
+
+  const ALERT_KINDS = new Set(['PAYMENT_OVERDUE', 'PAYMENT_DUE', 'LIMIT_WARNING', 'LIMIT_EXCEEDED']);
 
   // --- SVG Icons for WebPC Chrome ---
   const I = {
@@ -302,13 +329,13 @@ window.CareWebPC = (() => {
 
   function renderTopbarRight(ctx) {
     const { store, esc, avatarHtml } = ctx;
-    const alerts = computeAlerts(ctx);
+    const openCount = (store.notifications || []).filter((n) => n.status === 'OPEN').length;
     const firstName = String(store.user.name || 'Usuário').trim().split(/\s+/)[0];
     return `
       <div class="wp-topbar-right">
-        <button type="button" class="wp-bell-btn" id="wp-bell-btn" aria-label="Notificações">
+        <button type="button" class="wp-bell-btn" id="wp-bell-btn" aria-label="Notificações e Notas (${openCount} abertas)">
           ${I.bell}
-          ${alerts.length ? '<span class="wp-bell-dot"></span>' : ''}
+          ${openCount > 0 ? `<span class="wp-bell-count">${openCount > 99 ? '99+' : openCount}</span>` : ''}
         </button>
         <button type="button" class="wp-user-btn" data-wp-nav="profile">
           <span>${esc(firstName)}</span>
@@ -878,6 +905,7 @@ window.CareWebPC = (() => {
           ui.selectedMonth = { year: y, month: m };
           D.saveStore(store);
           closeModal();
+          await ctx.refreshAutoNotifications();
           render();
         } catch (ex) {
           draft.saving = false;
@@ -1814,6 +1842,419 @@ window.CareWebPC = (() => {
     `;
   }
 
+  // --- Sticky Notes, Tasks & Financial Alerts Drawer ---
+  function formatNotifTime(iso) {
+    if (!iso) return '';
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return '';
+    const now = new Date();
+    const sameDay = dt.getFullYear() === now.getFullYear() && dt.getMonth() === now.getMonth() && dt.getDate() === now.getDate();
+    if (sameDay) {
+      return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+    }
+    return `${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  function notifKindBadge(kind) {
+    if (kind === 'PAYMENT_OVERDUE') return '<span class="wp-note-kind overdue">⚠ Vencido</span>';
+    if (kind === 'PAYMENT_DUE') return '<span class="wp-note-kind due">⏰ Vence hoje</span>';
+    if (kind === 'LIMIT_EXCEEDED') return '<span class="wp-note-kind exceeded">🔥 Limite ultrapassado</span>';
+    if (kind === 'LIMIT_WARNING') return '<span class="wp-note-kind warn">⚠ No limite</span>';
+    if (kind === 'TASK') return '<span class="wp-note-kind">☑ Tarefa</span>';
+    return '<span class="wp-note-kind">📝 Nota</span>';
+  }
+
+  function notifSortScore(n) {
+    if (n.status === 'DONE') return 100;
+    if (n.isPinned) return 0;
+    if (n.kind === 'PAYMENT_OVERDUE') return 1;
+    if (n.kind === 'LIMIT_EXCEEDED') return 2;
+    if (n.kind === 'PAYMENT_DUE') return 3;
+    if (n.kind === 'LIMIT_WARNING') return 4;
+    if (n.kind === 'TASK') return 5;
+    return 6;
+  }
+
+  function openNotificationsDrawer(ctx) {
+    const { D, SB, store, esc, closeModal, getActiveUserId, showToast, normalizeSearchText, render } = ctx;
+    const root = document.getElementById('modal-root');
+
+    const updateBellBadgeInDom = () => {
+      const btn = document.getElementById('wp-bell-btn');
+      if (!btn) return;
+      const openCnt = (store.notifications || []).filter((n) => n.status === 'OPEN').length;
+      btn.innerHTML = `${I.bell}${openCnt > 0 ? `<span class="wp-bell-count">${openCnt > 99 ? '99+' : openCnt}</span>` : ''}`;
+    };
+
+    const paint = () => {
+      const all = (store.notifications || []).filter((n) => n.status !== 'DISMISSED');
+      const dismissedAlerts = (store.notifications || []).filter((n) => n.status === 'DISMISSED' && n.sourceKey);
+      const openCount = all.filter((n) => n.status === 'OPEN').length;
+      const q = normalizeSearchText(wpState.notifSearch);
+
+      const filtered = all
+        .filter((n) => {
+          if (wpState.notifTab === 'OPEN' && n.status !== 'OPEN') return false;
+          if (wpState.notifTab === 'DONE' && n.status !== 'DONE') return false;
+          if (wpState.notifTab === 'ALERTS' && !ALERT_KINDS.has(n.kind)) return false;
+          if (wpState.notifTab === 'NOTES' && ALERT_KINDS.has(n.kind)) return false;
+          if (q) {
+            const hay = normalizeSearchText(`${n.title} ${n.content}`);
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const sa = notifSortScore(a);
+          const sb = notifSortScore(b);
+          if (sa !== sb) return sa - sb;
+          return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+        });
+
+      const nf = wpState.notifForm;
+      const composerHtml = wpState.notifComposerOpen ? `
+        <form class="wp-notif-composer wp-note-${esc(nf.color)}" id="wpn-composer-form">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div style="display:inline-flex;gap:6px">
+              <button type="button" class="wp-notif-tab ${nf.kind === 'NOTE' ? 'active' : ''}" data-wpn-kind="NOTE">📝 Nota</button>
+              <button type="button" class="wp-notif-tab ${nf.kind === 'TASK' ? 'active' : ''}" data-wpn-kind="TASK">☑ Tarefa</button>
+            </div>
+            <div style="display:inline-flex;align-items:center;gap:6px">
+              ${NOTE_COLORS.map((c) => `
+                <button type="button" class="wp-note-color-dot ${nf.color === c.key ? 'selected' : ''}"
+                  style="background:${c.dot}" data-wpn-new-color="${c.key}" title="${c.label}" aria-label="${c.label}"></button>
+              `).join('')}
+            </div>
+          </div>
+          <input id="wpn-title" class="wp-input-sm" value="${esc(nf.title)}" placeholder="Título (opcional)" />
+          <textarea id="wpn-content" class="wp-input-sm" style="height:76px;padding:8px 11px;resize:vertical" placeholder="Escreva uma anotação ou tarefa...">${esc(nf.content)}</textarea>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <input id="wpn-due" class="wp-input-sm" style="width:155px;height:34px" type="date" value="${esc(nf.dueDate)}" title="Data de lembrete (opcional)" />
+            <div style="display:inline-flex;gap:8px">
+              <button type="button" class="wp-btn-outline" id="wpn-cancel-composer" style="height:34px">Cancelar</button>
+              <button type="submit" class="wp-btn-primary" style="height:34px;padding:0 14px" ${nf.saving ? 'disabled' : ''}>
+                ${nf.saving ? 'Salvando...' : (wpState.notifEditId ? 'Atualizar' : 'Salvar')}
+              </button>
+            </div>
+          </div>
+          ${nf.error ? `<div class="error-banner" style="padding:7px 10px;font-size:12px">${esc(nf.error)}</div>` : ''}
+        </form>
+      ` : '';
+
+      root.innerHTML = `
+        <div class="wp-notif-backdrop" data-close-notif="1">
+          <aside class="wp-notif-drawer" aria-label="Notificações e Notas">
+            <div class="wp-notif-head">
+              <div style="display:flex;align-items:center;gap:10px">
+                <button type="button" id="wpn-toggle-composer" style="width:34px;height:34px;border-radius:10px;background:rgba(255,255,255,0.18);color:#fff;display:inline-flex;align-items:center;justify-content:center" title="Nova nota ou tarefa">${I.plus}</button>
+                <div>
+                  <div style="font-family:'Outfit',sans-serif;font-weight:700;font-size:17px">Notificações & Notas</div>
+                  <div style="font-size:11.5px;color:rgba(255,255,255,0.84)">${openCount} pendente(s) · Notas por cor, tarefas e lembretes</div>
+                </div>
+              </div>
+              <button type="button" id="wpn-close" style="width:32px;height:32px;border-radius:50%;background:rgba(255,255,255,0.16);color:#fff;font-size:18px" aria-label="Fechar">×</button>
+            </div>
+
+            <div class="wp-notif-controls">
+              <input id="wpn-search" class="wp-input-sm" type="search" value="${esc(wpState.notifSearch)}" placeholder="Pesquisar notas, tarefas ou lembretes..." />
+              <div class="wp-notif-tabs">
+                ${[
+                  ['ALL', `Todas (${all.length})`],
+                  ['OPEN', `Abertas (${openCount})`],
+                  ['ALERTS', 'Alertas'],
+                  ['NOTES', 'Notas'],
+                  ['DONE', 'Concluídas']
+                ].map(([k, lbl]) => `
+                  <button type="button" class="wp-notif-tab ${wpState.notifTab === k ? 'active' : ''}" data-wpn-tab="${k}">${lbl}</button>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="wp-notif-list">
+              ${composerHtml}
+              ${filtered.length ? filtered.map((n) => {
+                const isDone = n.status === 'DONE';
+                const isAuto = Boolean(n.sourceKey);
+                const isPayAlert = (n.kind === 'PAYMENT_OVERDUE' || n.kind === 'PAYMENT_DUE') && n.transactionId && !isDone;
+                const dueBr = n.dueDate ? (() => { const [yy, mm, dd] = n.dueDate.split('-').map(Number); return D.formatDateBr(yy, mm, dd); })() : '';
+                return `
+                  <article class="wp-note-card wp-note-${esc(n.color)} ${isDone ? 'is-done' : ''}">
+                    <div class="wp-note-meta">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                        ${notifKindBadge(n.kind)}
+                        ${n.isPinned ? '<span title="Fixada">📌</span>' : ''}
+                        ${dueBr && !isAuto ? `<span style="font-weight:700">📅 ${esc(dueBr)}</span>` : ''}
+                      </div>
+                      <span>${esc(formatNotifTime(n.updatedAt || n.createdAt))}</span>
+                    </div>
+
+                    ${n.title ? `<div class="wp-note-title">${esc(n.title)}</div>` : ''}
+                    ${n.content ? `<div class="wp-note-content">${esc(n.content)}</div>` : ''}
+
+                    <div class="wp-note-actions">
+                      <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+                        <button type="button" class="wp-note-status-btn ${isDone ? 'done' : ''}" data-wpn-toggle-status="${n.id}" title="Alterar status com um clique">
+                          ${isDone ? '✓ Concluída' : '○ Concluir'}
+                        </button>
+                        ${isPayAlert ? `<button type="button" class="wp-note-pay-btn" data-wpn-pay-tx="${n.id}" title="Confirmar lançamento como pago/recebido">$ Confirmar</button>` : ''}
+                      </div>
+                      <div style="display:inline-flex;align-items:center;gap:5px">
+                        ${!isAuto ? `
+                          ${NOTE_COLORS.slice(0, 5).map((c) => `
+                            <button type="button" class="wp-note-color-dot ${n.color === c.key ? 'selected' : ''}"
+                              style="background:${c.dot};width:13px;height:13px" data-wpn-recolor="${n.id}:${c.key}" title="Cor ${c.label}"></button>
+                          `).join('')}
+                          <button type="button" class="wp-note-mini-btn" data-wpn-pin="${n.id}" title="${n.isPinned ? 'Desafixar' : 'Fixar no topo'}">${n.isPinned ? '★' : '☆'}</button>
+                          <button type="button" class="wp-note-mini-btn" data-wpn-edit="${n.id}" title="Editar">${I.edit}</button>
+                        ` : ''}
+                        <button type="button" class="wp-note-mini-btn danger" data-wpn-delete="${n.id}" title="Excluir com um clique">${I.trash}</button>
+                      </div>
+                    </div>
+                  </article>
+                `;
+              }).join('') : `
+                <div style="text-align:center;padding:34px 16px;color:#64748B">
+                  <div style="font-weight:700;color:#334155;margin-bottom:4px">Nenhuma notificação por aqui</div>
+                  <div style="font-size:12.5px">Clique em <b>+</b> acima para criar uma nota autoadesiva colorida ou tarefa.</div>
+                </div>
+              `}
+              ${dismissedAlerts.length ? `
+                <div style="text-align:center;padding-top:6px">
+                  <button type="button" id="wpn-restore-dismissed" style="color:#1B41C4;font-weight:700;font-size:12px">
+                    ↻ Restaurar ${dismissedAlerts.length} alerta(s) oculto(s)
+                  </button>
+                </div>
+              ` : ''}
+            </div>
+          </aside>
+        </div>
+      `;
+
+      updateBellBadgeInDom();
+
+      root.querySelector('.wp-notif-backdrop').addEventListener('click', (e) => {
+        if (e.target.dataset.closeNotif) closeModal();
+      });
+      document.getElementById('wpn-close').addEventListener('click', closeModal);
+
+      document.getElementById('wpn-toggle-composer').addEventListener('click', () => {
+        wpState.notifEditId = null;
+        wpState.notifForm = { kind: 'NOTE', title: '', content: '', color: 'yellow', dueDate: '', saving: false, error: '' };
+        wpState.notifComposerOpen = !wpState.notifComposerOpen;
+        paint();
+        if (wpState.notifComposerOpen) {
+          const ta = document.getElementById('wpn-content');
+          if (ta) ta.focus();
+        }
+      });
+
+      const searchInp = document.getElementById('wpn-search');
+      if (searchInp) {
+        searchInp.addEventListener('input', (e) => {
+          wpState.notifSearch = e.target.value;
+          paint();
+          const ref = document.getElementById('wpn-search');
+          if (ref) { ref.focus(); ref.setSelectionRange(ref.value.length, ref.value.length); }
+        });
+      }
+
+      document.querySelectorAll('[data-wpn-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => { wpState.notifTab = btn.dataset.wpnTab; paint(); });
+      });
+
+      const compForm = document.getElementById('wpn-composer-form');
+      if (compForm) {
+        const syncForm = () => {
+          wpState.notifForm.title = document.getElementById('wpn-title').value;
+          wpState.notifForm.content = document.getElementById('wpn-content').value;
+          wpState.notifForm.dueDate = document.getElementById('wpn-due').value;
+        };
+        document.querySelectorAll('[data-wpn-kind]').forEach((b) => {
+          b.addEventListener('click', () => { syncForm(); wpState.notifForm.kind = b.dataset.wpnKind; paint(); });
+        });
+        document.querySelectorAll('[data-wpn-new-color]').forEach((b) => {
+          b.addEventListener('click', () => { syncForm(); wpState.notifForm.color = b.dataset.wpnNewColor; paint(); });
+        });
+        document.getElementById('wpn-cancel-composer').addEventListener('click', () => {
+          wpState.notifComposerOpen = false;
+          wpState.notifEditId = null;
+          paint();
+        });
+        compForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          if (wpState.notifForm.saving) return;
+          syncForm();
+          const title = wpState.notifForm.title.trim();
+          const content = wpState.notifForm.content.trim();
+          if (!title && !content) {
+            wpState.notifForm.error = 'Escreva um título ou anotação.';
+            paint();
+            return;
+          }
+          const userId = await getActiveUserId();
+          if (!userId) { closeModal(); return; }
+
+          wpState.notifForm.saving = true;
+          wpState.notifForm.error = '';
+          paint();
+
+          if (wpState.notifEditId) {
+            const { data: updated, error } = await SB.updateNotification(wpState.notifEditId, {
+              kind: wpState.notifForm.kind,
+              title,
+              content,
+              color: wpState.notifForm.color,
+              dueDate: wpState.notifForm.dueDate || null
+            });
+            if (error) { wpState.notifForm.saving = false; wpState.notifForm.error = error; paint(); return; }
+            const idx = store.notifications.findIndex((x) => x.id === wpState.notifEditId);
+            if (idx >= 0) store.notifications[idx] = updated;
+            showToast('Nota atualizada.');
+          } else {
+            const { data: created, error } = await SB.createNotification(userId, {
+              kind: wpState.notifForm.kind,
+              title,
+              content,
+              color: wpState.notifForm.color,
+              dueDate: wpState.notifForm.dueDate || null
+            });
+            if (error) { wpState.notifForm.saving = false; wpState.notifForm.error = error; paint(); return; }
+            store.notifications.unshift(created);
+            showToast(wpState.notifForm.kind === 'TASK' ? 'Tarefa criada.' : 'Nota salva.');
+          }
+          D.saveStore(store);
+          wpState.notifComposerOpen = false;
+          wpState.notifEditId = null;
+          wpState.notifForm = { kind: 'NOTE', title: '', content: '', color: 'yellow', dueDate: '', saving: false, error: '' };
+          paint();
+        });
+      }
+
+      // 1-Click Status Toggle (OPEN <-> DONE)
+      document.querySelectorAll('[data-wpn-toggle-status]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = Number(btn.dataset.wpnToggleStatus);
+          const item = store.notifications.find((n) => n.id === id);
+          if (!item) return;
+          const nextStatus = item.status === 'DONE' ? 'OPEN' : 'DONE';
+          const { data: updated, error } = await SB.updateNotification(id, { status: nextStatus });
+          if (error) { showToast(error); return; }
+          Object.assign(item, updated);
+          D.saveStore(store);
+          showToast(nextStatus === 'DONE' ? 'Marcada como concluída.' : 'Reaberta.');
+          paint();
+        });
+      });
+
+      // 1-Click Confirm Payment on Payment Reminder
+      document.querySelectorAll('[data-wpn-pay-tx]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const notifId = Number(btn.dataset.wpnPayTx);
+          const item = store.notifications.find((n) => n.id === notifId);
+          if (!item?.transactionId) return;
+          const tx = store.transactions.find((t) => t.id === item.transactionId);
+          if (!tx) { showToast('Lançamento não encontrado.'); return; }
+          btn.disabled = true;
+          const { data: updatedTx, error: txErr } = await SB.updateTransaction(tx.id, { ...tx, isPending: false });
+          if (txErr) { btn.disabled = false; showToast(txErr); return; }
+          Object.assign(tx, updatedTx);
+          const { data: updatedNotif } = await SB.updateNotification(notifId, { status: 'DONE' });
+          if (updatedNotif) Object.assign(item, updatedNotif);
+          D.saveStore(store);
+          await ctx.refreshAutoNotifications();
+          showToast(tx.type === 'INCOME' ? 'Recebimento confirmado!' : 'Pagamento confirmado!');
+          render();
+          openNotificationsDrawer(ctx);
+        });
+      });
+
+      // 1-Click Recolor
+      document.querySelectorAll('[data-wpn-recolor]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const [idStr, color] = btn.dataset.wpnRecolor.split(':');
+          const id = Number(idStr);
+          const item = store.notifications.find((n) => n.id === id);
+          if (!item || item.color === color) return;
+          const { data: updated, error } = await SB.updateNotification(id, { color });
+          if (error) { showToast(error); return; }
+          Object.assign(item, updated);
+          D.saveStore(store);
+          paint();
+        });
+      });
+
+      // 1-Click Pin
+      document.querySelectorAll('[data-wpn-pin]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = Number(btn.dataset.wpnPin);
+          const item = store.notifications.find((n) => n.id === id);
+          if (!item) return;
+          const { data: updated, error } = await SB.updateNotification(id, { isPinned: !item.isPinned });
+          if (error) { showToast(error); return; }
+          Object.assign(item, updated);
+          D.saveStore(store);
+          paint();
+        });
+      });
+
+      // Edit Note/Task
+      document.querySelectorAll('[data-wpn-edit]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = Number(btn.dataset.wpnEdit);
+          const item = store.notifications.find((n) => n.id === id);
+          if (!item) return;
+          wpState.notifEditId = item.id;
+          wpState.notifForm = {
+            kind: item.kind === 'TASK' ? 'TASK' : 'NOTE',
+            title: item.title || '',
+            content: item.content || '',
+            color: item.color || 'yellow',
+            dueDate: item.dueDate || '',
+            saving: false,
+            error: ''
+          };
+          wpState.notifComposerOpen = true;
+          paint();
+        });
+      });
+
+      // 1-Click Delete (hard delete for manual notes/tasks; dismiss for auto-alerts)
+      document.querySelectorAll('[data-wpn-delete]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = Number(btn.dataset.wpnDelete);
+          const item = store.notifications.find((n) => n.id === id);
+          if (!item) return;
+          if (item.sourceKey) {
+            const { data: updated, error } = await SB.updateNotification(id, { status: 'DISMISSED' });
+            if (error) { showToast(error); return; }
+            Object.assign(item, updated);
+            showToast('Alerta removido.');
+          } else {
+            const { error } = await SB.deleteNotification(id);
+            if (error) { showToast(error); return; }
+            store.notifications = store.notifications.filter((n) => n.id !== id);
+            showToast('Nota excluída.');
+          }
+          D.saveStore(store);
+          paint();
+        });
+      });
+
+      const restoreBtn = document.getElementById('wpn-restore-dismissed');
+      if (restoreBtn) {
+        restoreBtn.addEventListener('click', async () => {
+          await Promise.all(dismissedAlerts.map((a) => SB.updateNotification(a.id, { status: 'OPEN' })));
+          dismissedAlerts.forEach((a) => { a.status = 'OPEN'; });
+          D.saveStore(store);
+          showToast('Alertas restaurados.');
+          paint();
+        });
+      }
+    };
+
+    paint();
+  }
+
   // --- Master Shell Renderer ---
   function renderShell(ctx) {
     const { ui } = ctx;
@@ -1856,22 +2297,12 @@ window.CareWebPC = (() => {
       if (btn) btn.addEventListener('click', () => openTxModal(ctx));
     });
 
-    // Notification bell
+    // Notification bell -> Sticky Notes, Tasks & Reminders Drawer
     const bellBtn = document.getElementById('wp-bell-btn');
     if (bellBtn) {
-      bellBtn.addEventListener('click', () => {
-        const alerts = computeAlerts(ctx);
-        openModal(`
-          <h3>Notificações</h3>
-          ${alerts.length ? alerts.map((a) => `
-            <div class="amber-banner" style="flex-direction:column;align-items:flex-start;gap:3px">
-              <div style="font-weight:700">${esc(a.title)}</div>
-              <div class="text-sec" style="font-size:12px">${esc(a.detail)}</div>
-            </div>
-          `).join('') : '<p class="text-sec" style="font-size:13px;margin:0">Tudo em dia! Nenhum alerta ou pendência neste mês.</p>'}
-          <button type="button" class="wp-btn-primary" id="wp-bell-close" style="height:40px">Fechar</button>
-        `);
-        document.getElementById('wp-bell-close').addEventListener('click', closeModal);
+      bellBtn.addEventListener('click', async () => {
+        await ctx.refreshAutoNotifications();
+        openNotificationsDrawer(ctx);
       });
     }
 
@@ -1919,6 +2350,7 @@ window.CareWebPC = (() => {
           store.transactions = store.transactions.filter((t) => t.id !== id);
           D.saveStore(store);
           closeModal();
+          await ctx.refreshAutoNotifications();
           showToast('Lançamento excluído.');
           render();
         });
@@ -2160,6 +2592,7 @@ window.CareWebPC = (() => {
         if (idx >= 0) store.limits[idx] = saved;
         else store.limits.push(saved);
         D.saveStore(store);
+        await ctx.refreshAutoNotifications();
         showToast('Limite salvo com sucesso.');
         render();
       });
@@ -2190,6 +2623,7 @@ window.CareWebPC = (() => {
           if (idx >= 0) store.limits[idx] = saved;
           D.saveStore(store);
           closeModal();
+          await ctx.refreshAutoNotifications();
           showToast('Limite atualizado.');
           render();
         });
@@ -2202,6 +2636,7 @@ window.CareWebPC = (() => {
         if (error) { showToast(error); return; }
         store.limits = store.limits.filter((l) => l.categoryId !== catId);
         D.saveStore(store);
+        await ctx.refreshAutoNotifications();
         showToast('Limite removido.');
         render();
       });

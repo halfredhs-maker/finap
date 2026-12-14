@@ -4,7 +4,7 @@
   const SB = window.CareSupabase;
   const esc = D.esc;
 
-  const APP_VERSION = 'v1.2.0';
+  const APP_VERSION = 'v1.3.0';
   const APP_BUILD_DATE = '2026-12-13';
   const WEBPC_STORAGE_KEY = 'care_finances_webpc_v1';
 
@@ -116,6 +116,7 @@
       closeModal,
       getActiveUserId,
       hydrateUserFromSession,
+      refreshAutoNotifications,
       setFullLayoutWebPc
     };
   }
@@ -214,6 +215,24 @@
     return null;
   }
 
+  async function refreshAutoNotifications() {
+    if (!store?.user?.id || !SB?.syncAutoNotifications) return;
+    try {
+      const updated = await SB.syncAutoNotifications(
+        store.user.id,
+        {
+          transactions: store.transactions || [],
+          categories: store.categories || [],
+          limits: store.limits || [],
+          notifications: store.notifications || []
+        },
+        D
+      );
+      store.notifications = updated || [];
+      D.saveStore(store);
+    } catch (_) {}
+  }
+
   async function hydrateUserFromSession(session) {
     const user = session?.user;
     if (!user) return;
@@ -232,6 +251,8 @@
     store.categories = workspace.categories;
     store.transactions = workspace.transactions;
     store.limits = workspace.limits;
+    store.notifications = workspace.notifications || [];
+    await refreshAutoNotifications();
     D.saveStore(store);
 
     if (workspace.error) {
@@ -2030,6 +2051,7 @@
         store.categories = [];
         store.transactions = [];
         store.limits = [];
+        store.notifications = [];
         D.saveStore(store);
         navigate('welcome');
       });

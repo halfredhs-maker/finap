@@ -257,6 +257,237 @@ body.layout-webpc .wp-bell-dot {
   background: #F4C424;
   border: 1.5px solid #1C42C4;
 }
+body.layout-webpc .wp-bell-count {
+  position: absolute;
+  top: -4px;
+  right: -5px;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #F4C424;
+  color: #102D9B;
+  font-size: 11px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid #1C42C4;
+  line-height: 1;
+}
+
+/* Sticky Notes & Notifications Drawer (WebPC) */
+body.layout-webpc .wp-notif-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.36);
+  z-index: 90;
+  display: flex;
+  justify-content: flex-end;
+}
+body.layout-webpc .wp-notif-drawer {
+  width: 470px;
+  max-width: 96vw;
+  height: 100vh;
+  background: #F8FAFD;
+  box-shadow: -8px 0 32px rgba(15, 36, 99, 0.18);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+body.layout-webpc .wp-notif-head {
+  background: linear-gradient(135deg, #102F9F 0%, #1E44C6 100%);
+  color: #FFFFFF;
+  padding: 16px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+body.layout-webpc .wp-notif-controls {
+  padding: 12px 16px 10px;
+  background: #FFFFFF;
+  border-bottom: 1px solid #E2E9F4;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+body.layout-webpc .wp-notif-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+body.layout-webpc .wp-notif-tab {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid #DCE5F2;
+  background: #F4F7FC;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 700;
+}
+body.layout-webpc .wp-notif-tab.active {
+  background: #1B41C4;
+  border-color: #1B41C4;
+  color: #FFFFFF;
+}
+body.layout-webpc .wp-notif-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+body.layout-webpc .wp-notif-composer {
+  border-radius: 14px;
+  padding: 13px 14px;
+  border: 1.5px solid #D5DFEE;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 3px 12px rgba(15, 23, 42, 0.06);
+}
+body.layout-webpc .wp-note-card {
+  position: relative;
+  border-radius: 13px;
+  padding: 12px 14px 10px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-top-width: 4px;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: opacity 0.15s ease, transform 0.12s ease;
+}
+body.layout-webpc .wp-note-card::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.08) 50%, #F8FAFD 50%);
+  border-top-left-radius: 4px;
+  pointer-events: none;
+}
+body.layout-webpc .wp-note-card.is-done {
+  opacity: 0.65;
+}
+body.layout-webpc .wp-note-card.is-done .wp-note-title,
+body.layout-webpc .wp-note-card.is-done .wp-note-content {
+  text-decoration: line-through;
+}
+
+/* Pastel Sticky Note Palettes */
+body.layout-webpc .wp-note-yellow { background: #FEF9C3; border-top-color: #EAB308; }
+body.layout-webpc .wp-note-pink   { background: #FCE7F3; border-top-color: #EC4899; }
+body.layout-webpc .wp-note-green  { background: #DCFCE7; border-top-color: #22C55E; }
+body.layout-webpc .wp-note-blue   { background: #DBEAFE; border-top-color: #3B82F6; }
+body.layout-webpc .wp-note-purple { background: #F3E8FF; border-top-color: #A855F7; }
+body.layout-webpc .wp-note-orange { background: #FFEDD5; border-top-color: #F97316; }
+body.layout-webpc .wp-note-red    { background: #FEE2E2; border-top-color: #EF4444; }
+
+body.layout-webpc .wp-note-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #475569;
+}
+body.layout-webpc .wp-note-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(255, 255, 255, 0.72);
+  color: #1F2D49;
+}
+body.layout-webpc .wp-note-kind.overdue,
+body.layout-webpc .wp-note-kind.exceeded { background: #DC2626; color: #FFFFFF; }
+body.layout-webpc .wp-note-kind.due { background: #EA580C; color: #FFFFFF; }
+body.layout-webpc .wp-note-kind.warn { background: #D97706; color: #FFFFFF; }
+
+body.layout-webpc .wp-note-title {
+  font-weight: 700;
+  font-size: 14px;
+  color: #162033;
+  line-height: 1.3;
+}
+body.layout-webpc .wp-note-content {
+  font-size: 13px;
+  color: #2A354D;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+body.layout-webpc .wp-note-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  flex-wrap: wrap;
+}
+body.layout-webpc .wp-note-status-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  color: #1F2D49;
+  font-size: 11.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+body.layout-webpc .wp-note-status-btn:hover { background: #FFFFFF; }
+body.layout-webpc .wp-note-status-btn.done {
+  background: #16A34A;
+  border-color: #16A34A;
+  color: #FFFFFF;
+}
+body.layout-webpc .wp-note-pay-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: #1B41C4;
+  color: #FFFFFF;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+body.layout-webpc .wp-note-pay-btn:hover { filter: brightness(1.08); }
+body.layout-webpc .wp-note-color-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(15, 23, 42, 0.2);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+body.layout-webpc .wp-note-color-dot.selected {
+  outline: 2px solid #1B41C4;
+  outline-offset: 1px;
+}
+body.layout-webpc .wp-note-mini-btn {
+  width: 27px;
+  height: 27px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.72);
+  color: #334155;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+}
+body.layout-webpc .wp-note-mini-btn:hover { background: #FFFFFF; color: #1B41C4; }
+body.layout-webpc .wp-note-mini-btn.danger:hover { background: #FEE2E2; color: #DC2626; }
 body.layout-webpc .wp-user-btn {
   display: inline-flex;
   align-items: center;

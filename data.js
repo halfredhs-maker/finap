@@ -345,7 +345,8 @@ window.CareData = (() => {
       },
       categories: [],
       transactions: [],
-      limits: []
+      limits: [],
+      notifications: []
     };
   }
 
@@ -366,7 +367,8 @@ window.CareData = (() => {
             },
             categories: Array.isArray(parsed.categories) ? parsed.categories : [],
             transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
-            limits: Array.isArray(parsed.limits) ? parsed.limits : []
+            limits: Array.isArray(parsed.limits) ? parsed.limits : [],
+            notifications: Array.isArray(parsed.notifications) ? parsed.notifications : []
           };
         }
       }

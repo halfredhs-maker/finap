@@ -146,6 +146,24 @@ window.CareSupabase = (() => {
     };
   }
 
+  function mapNotificationRow(row) {
+    return {
+      id: Number(row.id),
+      kind: row.kind || 'NOTE',
+      title: row.title || '',
+      content: row.content || '',
+      color: row.color || 'yellow',
+      status: row.status || 'OPEN',
+      dueDate: row.due_date || null,
+      isPinned: Boolean(row.is_pinned),
+      sourceKey: row.source_key || null,
+      transactionId: row.transaction_id != null ? Number(row.transaction_id) : null,
+      categoryId: row.category_id != null ? Number(row.category_id) : null,
+      createdAt: row.created_at || null,
+      updatedAt: row.updated_at || null
+    };
+  }
+
   // --- Auth ---
 
   async function signUp(name, email, password) {
@@ -500,17 +518,234 @@ window.CareSupabase = (() => {
     return { error: null };
   }
 
-  // --- Full Cloud Hydration (all 4 tables + signed avatar URL) ---
+  // --- Notifications, Colored Sticky Notes, Tasks & Reminders CRUD ---
+
+  const NOTIFICATION_SELECT = 'id, kind, title, content, color, status, due_date, is_pinned, source_key, transaction_id, category_id, created_at, updated_at';
+
+  async function fetchNotifications() {
+    const sb = requireClient();
+    const { data, error } = await sb
+      .from('notifications')
+      .select(NOTIFICATION_SELECT)
+      .order('is_pinned', { ascending: false })
+      .order('created_at', { ascending: false });
+    if (error) return { data: null, error: translateDbError(error) };
+    return { data: (data || []).map(mapNotificationRow), error: null };
+  }
+
+  async function createNotification(userId, payload) {
+    const sb = requireClient();
+    const { data, error } = await sb
+      .from('notifications')
+      .insert({
+        user_id: userId,
+        kind: payload.kind || 'NOTE',
+        title: String(payload.title || '').trim(),
+        content: String(payload.content || '').trim(),
+        color: payload.color || 'yellow',
+        status: payload.status || 'OPEN',
+        due_date: payload.dueDate || null,
+        is_pinned: Boolean(payload.isPinned),
+        source_key: payload.sourceKey || null,
+        transaction_id: payload.transactionId ?? null,
+        category_id: payload.categoryId ?? null
+      })
+      .select(NOTIFICATION_SELECT)
+      .single();
+    if (error) return { data: null, error: translateDbError(error) };
+    return { data: mapNotificationRow(data), error: null };
+  }
+
+  async function updateNotification(id, patch) {
+    const sb = requireClient();
+    const body = {};
+    if (patch.kind !== undefined) body.kind = patch.kind;
+    if (patch.title !== undefined) body.title = String(patch.title || '').trim();
+    if (patch.content !== undefined) body.content = String(patch.content || '').trim();
+    if (patch.color !== undefined) body.color = patch.color;
+    if (patch.status !== undefined) body.status = patch.status;
+    if (patch.dueDate !== undefined) body.due_date = patch.dueDate || null;
+    if (patch.isPinned !== undefined) body.is_pinned = Boolean(patch.isPinned);
+
+    const { data, error } = await sb
+      .from('notifications')
+      .update(body)
+      .eq('id', id)
+      .select(NOTIFICATION_SELECT)
+      .single();
+    if (error) return { data: null, error: translateDbError(error) };
+    return { data: mapNotificationRow(data), error: null };
+  }
+
+  async function deleteNotification(id) {
+    const sb = requireClient();
+    const { error } = await sb
+      .from('notifications')
+      .delete()
+      .eq('id', id);
+    if (error) return { error: translateDbError(error) };
+    return { error: null };
+  }
+
+  // Sync automatic financial alerts (overdue payments, due-today payments, categories >= 80% or >= 100% limit)
+  async function syncAutoNotifications(userId, { transactions = [], categories = [], limits = [], notifications = [] }, D) {
+    if (!client || !userId || !D) return notifications;
+
+    const today = new Date();
+    const todayYear = today.getFullYear();
+    const todayMonth = today.getMonth() + 1;
+    const todayDay = today.getDate();
+    const todayIso = toIsoDate(todayYear, todayMonth, todayDay);
+    const ymKey = `${todayYear}-${String(todayMonth).padStart(2, '0')}`;
+
+    const catMap = new Map(categories.map((c) => [c.id, c]));
+    const catNameOf = (id) => catMap.get(id)?.name || 'Categoria';
+
+    const desired = new Map();
+
+    // 1. Overdue and Due-Today pending transactions
+    for (const tx of transactions) {
+      if (!tx.isPending) continue;
+      const txIso = toIsoDate(tx.year, tx.month, tx.day);
+      const catName = catNameOf(tx.categoryId);
+      const valStr = D.formatBrl(tx.amountCents);
+      const notePart = tx.note ? ` · ${tx.note}` : '';
+      const dateBr = D.formatDateBr(tx.year, tx.month, tx.day);
+
+      if (txIso < todayIso) {
+        const key = `tx_overdue:${tx.id}`;
+        desired.set(key, {
+          sourceKey: key,
+          kind: 'PAYMENT_OVERDUE',
+          color: 'red',
+          title: `${tx.type === 'INCOME' ? 'Recebimento vencido' : 'Pagamento vencido'} · ${catName}`,
+          content: `Venceu em ${dateBr} · ${valStr}${notePart}`,
+          dueDate: txIso,
+          transactionId: tx.id,
+          categoryId: tx.categoryId
+        });
+      } else if (txIso === todayIso) {
+        const key = `tx_due_today:${tx.id}`;
+        desired.set(key, {
+          sourceKey: key,
+          kind: 'PAYMENT_DUE',
+          color: 'orange',
+          title: `${tx.type === 'INCOME' ? 'Recebimento hoje' : 'Vence hoje'} · ${catName}`,
+          content: `Vencimento hoje (${dateBr}) · ${valStr}${notePart}`,
+          dueDate: txIso,
+          transactionId: tx.id,
+          categoryId: tx.categoryId
+        });
+      }
+    }
+
+    // 2. Category limits at >= 80% or >= 100% in the current month
+    const curSummary = D.computeMonthSummary(transactions, { year: todayYear, month: todayMonth });
+    const spentByCat = new Map();
+    curSummary.monthTxs
+      .filter((t) => t.type === 'EXPENSE' && !t.isPending)
+      .forEach((t) => {
+        spentByCat.set(t.categoryId, (spentByCat.get(t.categoryId) || 0) + t.amountCents);
+      });
+
+    const monthName = D.MONTHS[todayMonth - 1];
+    for (const lim of limits) {
+      const spent = spentByCat.get(lim.categoryId) || 0;
+      const pct = lim.limitCents > 0 ? Math.round((spent / lim.limitCents) * 100) : 0;
+      if (pct >= 80) {
+        const exceeded = pct >= 100;
+        const key = `limit:${lim.categoryId}:${ymKey}`;
+        const catName = catNameOf(lim.categoryId);
+        desired.set(key, {
+          sourceKey: key,
+          kind: exceeded ? 'LIMIT_EXCEEDED' : 'LIMIT_WARNING',
+          color: exceeded ? 'red' : 'yellow',
+          title: exceeded
+            ? `Limite ultrapassado · ${catName} (${pct}%)`
+            : `No limite · ${catName} (${pct}%)`,
+          content: `${D.formatBrl(spent)} de ${D.formatBrl(lim.limitCents)} em ${monthName} ${todayYear}`,
+          dueDate: null,
+          transactionId: null,
+          categoryId: lim.categoryId
+        });
+      }
+    }
+
+    const existingByKey = new Map();
+    notifications.forEach((n) => {
+      if (n.sourceKey) existingByKey.set(n.sourceKey, n);
+    });
+
+    const toInsert = [];
+    const toUpdate = [];
+
+    for (const [key, item] of desired.entries()) {
+      const ex = existingByKey.get(key);
+      if (!ex) {
+        toInsert.push({
+          user_id: userId,
+          kind: item.kind,
+          title: item.title,
+          content: item.content,
+          color: item.color,
+          status: 'OPEN',
+          due_date: item.dueDate,
+          is_pinned: false,
+          source_key: item.sourceKey,
+          transaction_id: item.transactionId,
+          category_id: item.categoryId
+        });
+      } else if (
+        ex.status === 'OPEN' &&
+        (ex.title !== item.title || ex.content !== item.content || ex.kind !== item.kind || ex.color !== item.color)
+      ) {
+        toUpdate.push({
+          id: ex.id,
+          patch: { kind: item.kind, title: item.title, content: item.content, color: item.color, dueDate: item.dueDate }
+        });
+      } else if (ex.kind === 'LIMIT_WARNING' && item.kind === 'LIMIT_EXCEEDED' && ex.status !== 'DISMISSED') {
+        toUpdate.push({
+          id: ex.id,
+          patch: { kind: item.kind, title: item.title, content: item.content, color: item.color, status: 'OPEN' }
+        });
+      }
+    }
+
+    // Auto-resolve stale OPEN auto-alerts that are no longer triggered (e.g. transaction paid)
+    for (const n of notifications) {
+      if (n.sourceKey && n.status === 'OPEN' && !desired.has(n.sourceKey)) {
+        toUpdate.push({ id: n.id, patch: { status: 'DONE' } });
+      }
+    }
+
+    if (toInsert.length) {
+      await client
+        .from('notifications')
+        .upsert(toInsert, { onConflict: 'user_id,source_key', ignoreDuplicates: true });
+    }
+    if (toUpdate.length) {
+      await Promise.all(toUpdate.map((u) => updateNotification(u.id, u.patch)));
+    }
+
+    if (toInsert.length || toUpdate.length) {
+      const fresh = await fetchNotifications();
+      if (fresh.data) return fresh.data;
+    }
+    return notifications;
+  }
+
+  // --- Full Cloud Hydration (all 5 tables + signed avatar URL) ---
 
   async function loadUserWorkspace(userId) {
-    const [profile, catsRes, txsRes, limitsRes] = await Promise.all([
+    const [profile, catsRes, txsRes, limitsRes, notifRes] = await Promise.all([
       fetchProfile(userId),
       fetchCategories(),
       fetchTransactions(),
-      fetchLimits()
+      fetchLimits(),
+      fetchNotifications()
     ]);
 
-    const firstError = catsRes.error || txsRes.error || limitsRes.error || null;
+    const firstError = catsRes.error || txsRes.error || limitsRes.error || notifRes.error || null;
     const avatarDisplayUrl = profile?.photo_url
       ? await resolveAvatarDisplayUrl(profile.photo_url)
       : null;
@@ -521,6 +756,7 @@ window.CareSupabase = (() => {
       categories: catsRes.data || [],
       transactions: txsRes.data || [],
       limits: limitsRes.data || [],
+      notifications: notifRes.data || [],
       error: firstError
     };
   }
@@ -557,6 +793,11 @@ window.CareSupabase = (() => {
     fetchLimits,
     upsertLimit,
     deleteLimitByCategory,
+    fetchNotifications,
+    createNotification,
+    updateNotification,
+    deleteNotification,
+    syncAutoNotifications,
     loadUserWorkspace
   };
 })();
