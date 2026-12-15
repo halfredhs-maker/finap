@@ -4,9 +4,13 @@
   const SB = window.CareSupabase;
   const esc = D.esc;
 
-  const APP_VERSION = 'v1.3.0';
-  const APP_BUILD_DATE = '2026-12-13';
+  const APP_VERSION = 'v1.3.1';
+  const APP_BUILD_DATE = '2026-12-14';
   const WEBPC_STORAGE_KEY = 'care_finances_webpc_v1';
+
+  function sanitizeIosPassword(val) {
+    return String(val || '').replace(/\u2026/g, '...');
+  }
 
   function loadWebPcPreference() {
     try {
@@ -374,12 +378,12 @@
         </div>
         <div class="field-group">
           <label class="field-label" for="login-email">E-mail</label>
-          <input id="login-email" class="input-control" type="email" value="${esc(prefillEmail)}" placeholder="voce@email.com" autocomplete="email" required />
+          <input id="login-email" class="input-control" type="email" value="${esc(prefillEmail)}" placeholder="voce@email.com" autocomplete="email" autocapitalize="none" autocorrect="off" spellcheck="false" required />
         </div>
         <div class="field-group">
           <label class="field-label" for="login-pass">Senha</label>
           <div class="input-wrap">
-            <input id="login-pass" class="input-control with-right-btn" type="password" placeholder="Sua senha" autocomplete="current-password" required />
+            <input id="login-pass" class="input-control with-right-btn" type="password" placeholder="Sua senha" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required />
             <button type="button" class="input-eye-btn" data-toggle-eye="login-pass" aria-label="Mostrar ou ocultar senha">${svgEye(false)}</button>
           </div>
         </div>
@@ -417,12 +421,12 @@
         </div>
         <div class="field-group">
           <label class="field-label" for="su-email">E-mail</label>
-          <input id="su-email" class="input-control" type="email" placeholder="voce@email.com" required />
+          <input id="su-email" class="input-control" type="email" placeholder="voce@email.com" autocomplete="email" autocapitalize="none" autocorrect="off" spellcheck="false" required />
         </div>
         <div class="field-group">
           <label class="field-label" for="su-pass">Senha</label>
           <div class="input-wrap">
-            <input id="su-pass" class="input-control with-right-btn" type="password" placeholder="Crie uma senha (mín. 6 caracteres)" required />
+            <input id="su-pass" class="input-control with-right-btn" type="password" placeholder="Crie uma senha (mín. 6 caracteres)" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" required />
             <button type="button" class="input-eye-btn" data-toggle-eye="su-pass" aria-label="Mostrar ou ocultar senha">${svgEye(false)}</button>
           </div>
         </div>
@@ -466,7 +470,7 @@
         <form id="rec-step1-form" style="display:flex;flex-direction:column;gap:14px">
           <div class="field-group">
             <label class="field-label" for="rec-email">E-mail</label>
-            <input id="rec-email" class="input-control" type="email" value="${esc(r.email)}" placeholder="voce@email.com" autocomplete="email" required ${r.loading ? 'disabled' : ''} />
+            <input id="rec-email" class="input-control" type="email" value="${esc(r.email)}" placeholder="voce@email.com" autocomplete="email" autocapitalize="none" autocorrect="off" spellcheck="false" required ${r.loading ? 'disabled' : ''} />
           </div>
           ${r.error ? `<div class="error-banner">${esc(r.error)}</div>` : ''}
           <button class="btn-yellow" type="submit" ${r.loading ? 'disabled' : ''}>${r.loading ? 'Enviando...' : 'Enviar código'}</button>
@@ -479,18 +483,18 @@
       const now = Date.now();
       const cool = Math.max(0, 60 - Math.floor((now - r.lastSentAt) / 1000));
       body = `
-        <h2 style="font-size:24px">Código de 6 dígitos</h2>
+        <h2 style="font-size:24px">Código de verificação</h2>
         <p class="text-sec" style="margin:0;font-size:14px">${esc(r.info)}</p>
         <div class="amber-banner" style="flex-direction:column;align-items:stretch;gap:4px;padding:12px 14px">
           <div style="font-weight:700;font-size:13px">Verifique sua caixa de entrada</div>
           <div style="font-size:12px;color:var(--text-sec);line-height:1.45">
-            Enviado para <b>${esc(r.email)}</b>. Informe o código de 6 dígitos abaixo ou clique diretamente no link de recuperação do e-mail (confira também a pasta de spam).
+            Enviado para <b>${esc(r.email)}</b>. Informe o código numérico de 6 a 8 dígitos abaixo ou clique diretamente no link de recuperação do e-mail (confira também a pasta de spam).
           </div>
         </div>
         <form id="rec-step2-form" style="display:flex;flex-direction:column;gap:12px">
           <div class="field-group">
             <label class="field-label" for="rec-code">Digite o código recebido</label>
-            <input id="rec-code" class="input-control" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required ${r.loading ? 'disabled' : ''} />
+            <input id="rec-code" class="input-control" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,8}" maxlength="8" placeholder="00000000" required ${r.loading ? 'disabled' : ''} />
           </div>
           ${r.error ? `<div class="error-banner">${esc(r.error)}</div>` : ''}
           <button class="btn-yellow" type="submit" ${r.loading ? 'disabled' : ''}>${r.loading ? 'Verificando...' : 'Verificar código'}</button>
@@ -510,14 +514,14 @@
           <div class="field-group">
             <label class="field-label" for="rec-new-pass">Nova senha</label>
             <div class="input-wrap">
-              <input id="rec-new-pass" class="input-control with-right-btn" type="password" placeholder="Pelo menos 6 caracteres" autocomplete="new-password" minlength="6" required ${r.loading ? 'disabled' : ''} />
+              <input id="rec-new-pass" class="input-control with-right-btn" type="password" placeholder="Pelo menos 6 caracteres" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" minlength="6" required ${r.loading ? 'disabled' : ''} />
               <button type="button" class="input-eye-btn" data-toggle-eye="rec-new-pass">${svgEye(false)}</button>
             </div>
           </div>
           <div class="field-group">
             <label class="field-label" for="rec-conf-pass">Confirmar nova senha</label>
             <div class="input-wrap">
-              <input id="rec-conf-pass" class="input-control with-right-btn" type="password" placeholder="Repita a nova senha" autocomplete="new-password" minlength="6" required ${r.loading ? 'disabled' : ''} />
+              <input id="rec-conf-pass" class="input-control with-right-btn" type="password" placeholder="Repita a nova senha" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" minlength="6" required ${r.loading ? 'disabled' : ''} />
               <button type="button" class="input-eye-btn" data-toggle-eye="rec-conf-pass">${svgEye(false)}</button>
             </div>
           </div>
@@ -1506,13 +1510,24 @@
       });
     });
 
+    // Normalize iOS Smart Punctuation (ellipsis … -> ...) on password inputs
+    ['login-pass', 'su-pass', 'rec-new-pass', 'rec-conf-pass', 'cp-curr', 'cp-new', 'cp-conf'].forEach((id) => {
+      const inp = document.getElementById(id);
+      if (inp) {
+        inp.addEventListener('input', () => {
+          const clean = sanitizeIosPassword(inp.value);
+          if (inp.value !== clean) inp.value = clean;
+        });
+      }
+    });
+
     // Login form (Supabase Auth)
     const loginForm = document.getElementById('login-form');
     if (loginForm) {
       loginForm.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const email = document.getElementById('login-email').value.trim();
-        const pass = document.getElementById('login-pass').value;
+        const email = document.getElementById('login-email').value.trim().toLowerCase();
+        const pass = sanitizeIosPassword(document.getElementById('login-pass').value);
         const err = document.getElementById('login-err');
         const btn = document.getElementById('login-submit-btn');
         err.innerHTML = '';
@@ -1527,9 +1542,28 @@
         btn.disabled = true;
         btn.textContent = 'Entrando...';
         try {
-          const { data, error } = await SB.signIn(email, pass);
+          const { data, error, code } = await SB.signIn(email, pass);
           if (error) {
-            err.innerHTML = `<div class="error-banner">${esc(error)}</div>`;
+            const resendHtml = code === 'email_not_confirmed'
+              ? `<button type="button" id="login-resend-confirm" class="btn-outline" style="margin-top:8px;height:38px;font-size:13px">Reenviar e-mail de confirmação</button>`
+              : '';
+            err.innerHTML = `<div class="error-banner">${esc(error)}</div>${resendHtml}`;
+            const resendBtn = document.getElementById('login-resend-confirm');
+            if (resendBtn) {
+              resendBtn.addEventListener('click', async () => {
+                resendBtn.disabled = true;
+                resendBtn.textContent = 'Reenviando...';
+                const { error: rErr } = await SB.resendSignupConfirmation(email);
+                if (rErr) {
+                  showToast(rErr);
+                  resendBtn.disabled = false;
+                  resendBtn.textContent = 'Reenviar e-mail de confirmação';
+                } else {
+                  showToast('E-mail de confirmação reenviado! Verifique sua caixa de entrada e spam.');
+                  resendBtn.textContent = 'E-mail reenviado ✓';
+                }
+              });
+            }
             return;
           }
           await hydrateUserFromSession(data.session);
@@ -1551,8 +1585,8 @@
       signupForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         const name = document.getElementById('su-name').value.trim();
-        const email = document.getElementById('su-email').value.trim();
-        const pass = document.getElementById('su-pass').value;
+        const email = document.getElementById('su-email').value.trim().toLowerCase();
+        const pass = sanitizeIosPassword(document.getElementById('su-pass').value);
         const err = document.getElementById('signup-err');
         const btn = document.getElementById('signup-submit-btn');
         err.innerHTML = '';
@@ -1575,7 +1609,28 @@
             showToast('Conta criada com sucesso!');
             navigate('home');
           } else {
-            err.innerHTML = `<div class="success-banner">Conta criada! Enviamos um e-mail de confirmação para ${esc(email)}. Confirme sua conta e faça login.</div>`;
+            err.innerHTML = `
+              <div class="success-banner">
+                Conta criada! Enviamos um e-mail de confirmação para <b>${esc(email)}</b>. Abra o link do e-mail antes de fazer login (confira também o spam).
+              </div>
+              <button type="button" id="su-resend-confirm" class="btn-outline" style="margin-top:8px;height:38px;font-size:13px">Reenviar e-mail de confirmação</button>
+            `;
+            const suResend = document.getElementById('su-resend-confirm');
+            if (suResend) {
+              suResend.addEventListener('click', async () => {
+                suResend.disabled = true;
+                suResend.textContent = 'Reenviando...';
+                const { error: rErr } = await SB.resendSignupConfirmation(email);
+                if (rErr) {
+                  showToast(rErr);
+                  suResend.disabled = false;
+                  suResend.textContent = 'Reenviar e-mail de confirmação';
+                } else {
+                  showToast('E-mail de confirmação reenviado!');
+                  suResend.textContent = 'E-mail reenviado ✓';
+                }
+              });
+            }
           }
         } catch (ex) {
           err.innerHTML = `<div class="error-banner">${esc(ex.message || 'Erro ao criar conta.')}</div>`;
@@ -1593,7 +1648,7 @@
     if (rec1) {
       rec1.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const email = document.getElementById('rec-email').value.trim();
+        const email = document.getElementById('rec-email').value.trim().toLowerCase();
         if (!email.includes('@')) {
           ui.recovery.error = 'Informe um e-mail válido.';
           render();
@@ -1632,7 +1687,7 @@
     const recCodeInput = document.getElementById('rec-code');
     if (recCodeInput) {
       recCodeInput.addEventListener('input', (e) => {
-        const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+        const digits = e.target.value.replace(/\D/g, '').slice(0, 8);
         if (e.target.value !== digits) e.target.value = digits;
       });
     }
@@ -1641,8 +1696,8 @@
       rec2.addEventListener('submit', async (e) => {
         e.preventDefault();
         const code = (document.getElementById('rec-code')?.value || '').replace(/\D/g, '').trim();
-        if (code.length !== 6) {
-          ui.recovery.error = 'Digite o código numérico de 6 dígitos.';
+        if (code.length < 6 || code.length > 8) {
+          ui.recovery.error = 'Digite o código numérico recebido no e-mail (6 a 8 dígitos).';
           render();
           startRecoveryTick();
           return;

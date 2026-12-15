@@ -39,7 +39,7 @@ window.CareSupabase = (() => {
       return 'Muitas solicitações em pouco tempo. Aguarde 60 segundos antes de tentar novamente.';
     }
     if (code === 'otp_expired' || lower.includes('expired') || lower.includes('invalid token') || lower.includes('token has expired or is invalid')) {
-      return 'Código inválido ou expirado. Verifique os 6 dígitos ou solicite um novo código.';
+      return 'Código inválido ou expirado. Verifique os dígitos recebidos ou solicite um novo código.';
     }
     if (code === 'invalid_credentials' || lower.includes('invalid login credentials')) {
       return 'E-mail ou senha incorretos.';
@@ -166,16 +166,32 @@ window.CareSupabase = (() => {
 
   // --- Auth ---
 
+  function normalizeEmail(email) {
+    return String(email || '').trim().toLowerCase();
+  }
+
   async function signUp(name, email, password) {
     const sb = requireClient();
     const redirectTo = getRedirectUrl();
     const { data, error } = await sb.auth.signUp({
-      email,
+      email: normalizeEmail(email),
       password,
       options: {
         data: { name },
         ...(redirectTo ? { emailRedirectTo: redirectTo } : {})
       }
+    });
+    if (error) return { data: null, error: translateAuthError(error), code: error.code || '' };
+    return { data, error: null, code: '' };
+  }
+
+  async function resendSignupConfirmation(email) {
+    const sb = requireClient();
+    const redirectTo = getRedirectUrl();
+    const { data, error } = await sb.auth.resend({
+      type: 'signup',
+      email: normalizeEmail(email),
+      options: redirectTo ? { emailRedirectTo: redirectTo } : undefined
     });
     if (error) return { data: null, error: translateAuthError(error) };
     return { data, error: null };
@@ -183,9 +199,12 @@ window.CareSupabase = (() => {
 
   async function signIn(email, password) {
     const sb = requireClient();
-    const { data, error } = await sb.auth.signInWithPassword({ email, password });
-    if (error) return { data: null, error: translateAuthError(error) };
-    return { data, error: null };
+    const { data, error } = await sb.auth.signInWithPassword({
+      email: normalizeEmail(email),
+      password
+    });
+    if (error) return { data: null, error: translateAuthError(error), code: error.code || '' };
+    return { data, error: null, code: '' };
   }
 
   async function signOut() {
@@ -209,7 +228,7 @@ window.CareSupabase = (() => {
     const sb = requireClient();
     const redirectTo = getRedirectUrl();
     const options = redirectTo ? { redirectTo } : undefined;
-    const { data, error } = await sb.auth.resetPasswordForEmail(email, options);
+    const { data, error } = await sb.auth.resetPasswordForEmail(normalizeEmail(email), options);
     if (error) return { data: null, error: translateAuthError(error), rawError: error };
     return { data, error: null, rawError: null };
   }
@@ -217,11 +236,11 @@ window.CareSupabase = (() => {
   async function verifyRecoveryCode(email, token) {
     const sb = requireClient();
     const cleaned = String(token || '').replace(/\D/g, '').trim();
-    if (cleaned.length !== 6) {
-      return { data: null, error: 'Digite o código numérico de 6 dígitos.' };
+    if (cleaned.length < 6 || cleaned.length > 8) {
+      return { data: null, error: 'Digite o código numérico recebido no e-mail (6 a 8 dígitos).' };
     }
     const { data, error } = await sb.auth.verifyOtp({
-      email,
+      email: normalizeEmail(email),
       token: cleaned,
       type: 'recovery'
     });
@@ -768,6 +787,7 @@ window.CareSupabase = (() => {
     translateAuthError,
     translateDbError,
     signUp,
+    resendSignupConfirmation,
     signIn,
     signOut,
     getSession,
