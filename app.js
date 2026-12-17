@@ -4,8 +4,8 @@
   const SB = window.CareSupabase;
   const esc = D.esc;
 
-  const APP_VERSION = 'v1.3.1';
-  const APP_BUILD_DATE = '2026-12-14';
+  const APP_VERSION = 'v1.4.0';
+  const APP_BUILD_DATE = '2026-12-16';
   const WEBPC_STORAGE_KEY = 'care_finances_webpc_v1';
 
   function sanitizeIosPassword(val) {
@@ -131,7 +131,10 @@
       ui.recoveryTimer = null;
     }
     if (route === 'add_tx' && ui.fullLayoutWebPc && window.CareWebPC) {
-      window.CareWebPC.openTxModal(buildWebPcContext(), { txId: opts.txId ?? null });
+      window.CareWebPC.openTxModal(buildWebPcContext(), {
+        txId: opts.txId ?? null,
+        presetCreditPayment: Boolean(opts.presetCreditPayment)
+      });
       return;
     }
     ui.route = route;
@@ -141,29 +144,37 @@
       if (existing) {
         ui.txForm = {
           type: existing.type,
-          isPending: existing.isPending,
+          isPending: Boolean(existing.isPending),
+          isCredit: Boolean(existing.isCredit),
           amountText: (existing.amountCents / 100).toFixed(2).replace('.', ','),
           categoryId: existing.categoryId,
           note: existing.note,
           dateIso: `${existing.year}-${String(existing.month).padStart(2, '0')}-${String(existing.day).padStart(2, '0')}`,
-          isRecurring: existing.isRecurring,
+          isRecurring: Boolean(existing.isRecurring),
+          repeatMonths: Math.max(1, Number(existing.totalInstallments || 1)),
+          saving: false,
           error: ''
         };
       } else {
-        const firstExp = store.categories.find((c) => c.type === 'EXPENSE' || c.type === 'BOTH');
+        const creditCat = D.getCreditPaymentCategory(store.categories);
+        const firstExp = store.categories.find((c) => !D.isCreditPaymentCategory(c) && (c.type === 'EXPENSE' || c.type === 'BOTH'))
+          || store.categories.find((c) => c.type === 'EXPENSE' || c.type === 'BOTH');
         const today = new Date();
         const isCurrentMonth =
           ui.selectedMonth.year === today.getFullYear() &&
           ui.selectedMonth.month === today.getMonth() + 1;
         const defaultDay = isCurrentMonth ? today.getDate() : 1;
+        const useCreditPay = Boolean(opts.presetCreditPayment && creditCat);
         ui.txForm = {
           type: 'EXPENSE',
           isPending: false,
+          isCredit: false,
           amountText: '',
-          categoryId: firstExp ? firstExp.id : store.categories[0]?.id || 0,
-          note: '',
+          categoryId: useCreditPay ? creditCat.id : (firstExp ? firstExp.id : store.categories[0]?.id || 0),
+          note: useCreditPay ? 'Pagamento fatura crédito' : '',
           dateIso: `${ui.selectedMonth.year}-${String(ui.selectedMonth.month).padStart(2, '0')}-${String(defaultDay).padStart(2, '0')}`,
           isRecurring: false,
+          repeatMonths: 2,
           saving: false,
           error: ''
         };
@@ -307,11 +318,25 @@
   function txRowHtml(tx) {
     const cat = catById(tx.categoryId);
     const isInc = tx.type === 'INCOME';
+    const isCredit = Boolean(tx.isCredit);
+    const isFuture = isCredit && D.isFutureCredit(tx);
+    const instTag = D.formatInstallmentTag(tx);
     const signed = isInc ? tx.amountCents : -tx.amountCents;
-    const color = isInc ? 'var(--green)' : 'var(--red)';
+    const color = isInc ? 'var(--green)' : (isCredit ? '#1D4ED8' : 'var(--red)');
     const opacity = tx.isPending ? 'opacity:0.72;' : '';
     const dateStr = D.formatRelativeDate(tx.year, tx.month, tx.day);
-    const sub = tx.note ? `${tx.note} · ${dateStr}` : dateStr;
+    const subParts = [];
+    if (tx.note) subParts.push(tx.note);
+    if (instTag && !String(tx.note || '').includes(instTag)) subParts.push(instTag);
+    subParts.push(dateStr);
+    const sub = subParts.join(' · ');
+    const badgeHtml = isFuture
+      ? `<span class="credit-future-chip">💳 Crédito futuro</span>`
+      : isCredit
+        ? `<span class="credit-chip">💳 Crédito</span>`
+        : tx.isPending
+          ? `<span class="pending-chip">Pendente</span>`
+          : '';
     return `
       <button class="tx-row" data-edit-tx="${tx.id}">
         <span class="cat-badge" style="background:${esc(cat.color)}22;color:${esc(cat.color)}">
@@ -320,7 +345,7 @@
         <span class="tx-main">
           <span class="tx-title-line">
             <span class="tx-cat-name">${esc(cat.name)}</span>
-            ${tx.isPending ? `<span class="pending-chip">Pendente</span>` : ''}
+            ${badgeHtml}
           </span>
           <div class="tx-sub">${esc(sub)}</div>
         </span>
@@ -548,10 +573,17 @@
 
   // --- Screen 5: Home ---
   function renderHome() {
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const sum = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
     const recent = [...sum.monthTxs]
       .sort((a, b) => (b.year - a.year) || (b.month - a.month) || (b.day - a.day) || (b.id - a.id))
       .slice(0, 6);
+    const creditLim = sum.creditCatId
+      ? store.limits.find((l) => l.categoryId === sum.creditCatId)
+      : null;
+    const creditLimPct = creditLim && creditLim.limitCents > 0
+      ? Math.round((sum.creditDebt / creditLim.limitCents) * 100)
+      : 0;
+    const creditBarColor = creditLimPct > 100 ? '#FCA5A5' : creditLimPct >= 80 ? '#FDE047' : '#86EFAC';
 
     return `
       <div class="royal-header">
@@ -570,6 +602,9 @@
             <div class="display-font" style="font-size:34px;font-weight:800;letter-spacing:-0.6px;margin-top:2px">
               ${esc(D.formatBrl(sum.balance))}
             </div>
+            <div style="font-size:12px;color:rgba(255,255,255,0.78);margin-top:4px">
+              Saldo previsto: <b>${esc(D.formatBrl(sum.projectedBalance))}</b>
+            </div>
           </div>
           <div class="grid-2">
             <div class="stat-white-card">
@@ -583,7 +618,7 @@
           </div>
           <button class="pending-banner" id="home-open-pending">
             <div>
-              <div style="font-size:12px;font-weight:700">Pendentes no mês</div>
+              <div style="font-size:12px;font-weight:700">Pendentes e compromissos no mês</div>
               <div style="font-size:12px;color:rgba(255,255,255,0.88);margin-top:2px">
                 a receber ${esc(D.formatBrl(sum.pendingReceivable, { dropZeroCents: true }))} · a pagar ${esc(D.formatBrl(sum.pendingPayable, { dropZeroCents: true }))}
               </div>
@@ -594,6 +629,54 @@
       </div>
 
       <div class="page-body">
+        <div class="credit-summary-card">
+          <div class="credit-summary-top">
+            <div>
+              <div style="font-size:12px;font-weight:700;color:rgba(255,255,255,0.88)">💳 Despesas no Crédito</div>
+              <div class="display-font" style="font-size:26px;font-weight:800;margin-top:2px">
+                ${esc(D.formatBrl(sum.creditDebt))}
+              </div>
+              <div style="font-size:11px;color:rgba(255,255,255,0.75);margin-top:2px">
+                Dívida acumulada até o mês · já incluso em A pagar
+              </div>
+            </div>
+            <button type="button" class="credit-pay-btn" id="home-pay-credit-btn">Registrar pagamento</button>
+          </div>
+          ${creditLim ? `
+            <div>
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;color:rgba(255,255,255,0.88);margin-bottom:5px">
+                <span>Limite de crédito: ${esc(D.formatBrl(creditLim.limitCents, { dropZeroCents: true }))}</span>
+                <b>${creditLimPct}%</b>
+              </div>
+              <div class="progress-track" style="background:rgba(255,255,255,0.2)">
+                <div class="progress-fill" style="width:${Math.min(100, creditLimPct)}%;background:${creditBarColor}"></div>
+              </div>
+            </div>
+          ` : ''}
+          <div class="credit-mini-grid">
+            <div class="credit-mini-box">
+              <div class="credit-mini-label">Saldo anterior</div>
+              <div class="credit-mini-val">${esc(D.formatBrl(sum.creditPreviousBalance, { dropZeroCents: true }))}</div>
+            </div>
+            <div class="credit-mini-box">
+              <div class="credit-mini-label">Crédito do mês</div>
+              <div class="credit-mini-val">${esc(D.formatBrl(sum.creditMonthNew, { dropZeroCents: true }))}</div>
+            </div>
+            <div class="credit-mini-box">
+              <div class="credit-mini-label">Pagamentos do mês</div>
+              <div class="credit-mini-val">${esc(D.formatBrl(sum.creditMonthPaid, { dropZeroCents: true }))}</div>
+            </div>
+            <div class="credit-mini-box">
+              <div class="credit-mini-label">Parcelas futuras</div>
+              <div class="credit-mini-val">${esc(D.formatBrl(sum.creditFutureInstallments, { dropZeroCents: true }))}</div>
+            </div>
+          </div>
+          <div class="credit-summary-foot">
+            <span style="color:rgba(255,255,255,0.85)">Total de compromissos (atual + futuro)</span>
+            <b class="display-font" style="font-size:14px">${esc(D.formatBrl(sum.creditTotalCommitments, { dropZeroCents: true }))}</b>
+          </div>
+        </div>
+
         <div style="display:flex;justify-content:space-between;align-items:center">
           <h3 style="font-size:17px">Transações recentes</h3>
           <button style="color:var(--royal);font-weight:700;font-size:13px" id="home-view-all">Ver tudo</button>
@@ -620,12 +703,13 @@
 
   // --- Screen 6: Transactions ---
   function renderTransactions() {
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const sum = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
     const q = ui.txSearch.trim().toLowerCase();
     const filtered = sum.monthTxs
       .filter((t) => {
         if (ui.txTab === 'INCOME' && t.type !== 'INCOME') return false;
         if (ui.txTab === 'EXPENSE' && t.type !== 'EXPENSE') return false;
+        if (ui.txTab === 'CREDIT' && !t.isCredit) return false;
         if (ui.txOnlyPending && !t.isPending) return false;
         if (q) {
           const catName = catById(t.categoryId).name.toLowerCase();
@@ -667,7 +751,7 @@
               <div class="stat-value" style="font-size:18px">${esc(D.formatBrl(sum.pendingReceivable))}</div>
             </div>
             <div class="stat-translucent-card">
-              <div class="stat-label">A pagar</div>
+              <div class="stat-label">A pagar (incl. crédito)</div>
               <div class="stat-value" style="font-size:18px">${esc(D.formatBrl(sum.pendingPayable))}</div>
             </div>
           </div>
@@ -678,7 +762,7 @@
         <input id="tx-search" class="input-control" style="background:#fff" type="search" value="${esc(ui.txSearch)}" placeholder="Buscar por categoria ou nota" />
 
         <div class="pill-row">
-          ${[['ALL', 'Todas'], ['INCOME', 'Receitas'], ['EXPENSE', 'Despesas']].map(([k, lbl]) => `
+          ${[['ALL', 'Todas'], ['INCOME', 'Receitas'], ['EXPENSE', 'Despesas'], ['CREDIT', '💳 Crédito']].map(([k, lbl]) => `
             <button class="pill-btn ${ui.txTab === k ? 'active' : ''}" data-tx-tab="${k}">${lbl}</button>
           `).join('')}
         </div>
@@ -712,8 +796,32 @@
     const isEdit = Boolean(ui.editTxId);
     const eligibleCats = store.categories.filter((c) => c.type === 'BOTH' || c.type === f.type);
     if (eligibleCats.length && !eligibleCats.some((c) => c.id === f.categoryId)) {
-      f.categoryId = eligibleCats[0].id;
+      const nonSys = eligibleCats.find((c) => !D.isCreditPaymentCategory(c));
+      f.categoryId = (nonSys || eligibleCats[0]).id;
     }
+
+    const selectedCat = catById(f.categoryId);
+    const isCreditPayCat = D.isCreditPaymentCategory(selectedCat);
+    if (f.type === 'INCOME') {
+      f.isCredit = false;
+    }
+    if (isCreditPayCat) {
+      f.isCredit = false;
+      f.isPending = false;
+      f.isRecurring = false;
+      f.repeatMonths = 1;
+    } else if (f.isCredit) {
+      f.isPending = false;
+    }
+
+    const [dy, dm] = (f.dateIso || `${ui.selectedMonth.year}-${String(ui.selectedMonth.month).padStart(2, '0')}-01`).split('-').map(Number);
+    const dateYm = { year: dy || ui.selectedMonth.year, month: dm || ui.selectedMonth.month };
+    const txsForDebt = isEdit ? store.transactions.filter((t) => t.id !== ui.editTxId) : store.transactions;
+    const debtSnap = D.computeFinancialSnapshot(txsForDebt, store.categories, dateYm);
+    const availableDebt = debtSnap.creditDebt;
+
+    const previewCents = D.parseBrlToCents(f.amountText) || 0;
+    const repeatCount = Math.max(2, Math.min(24, Number(f.repeatMonths) || 2));
 
     return `
       <div class="royal-header">
@@ -732,13 +840,42 @@
           <button type="button" class="seg-btn ${f.type === 'INCOME' ? 'income-active' : ''}" data-txform-type="INCOME">RECEITA</button>
         </div>
 
-        <label class="card" style="padding:12px 14px;display:flex;align-items:center;gap:10px;cursor:pointer">
-          <input id="txf-pending" type="checkbox" ${f.isPending ? 'checked' : ''} style="width:18px;height:18px;accent-color:var(--royal)" />
+        ${isCreditPayCat ? `
+          <div class="${availableDebt > 0 ? 'info-banner-blue' : 'amber-banner'}" style="flex-direction:column;align-items:stretch">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <b>💳 Pagamento de Despesas no Crédito</b>
+              ${availableDebt > 0 ? `<button type="button" id="txf-fill-debt" style="background:#1D4ED8;color:#fff;padding:4px 10px;border-radius:8px;font-size:11.5px;font-weight:700">Usar total (${esc(D.formatBrl(availableDebt))})</button>` : ''}
+            </div>
+            <div>
+              Dívida acumulada disponível até <b>${esc(D.MONTHS[dateYm.month - 1])}/${dateYm.year}</b>: <b>${esc(D.formatBrl(availableDebt))}</b>.
+              ${availableDebt <= 0 ? ' Não há saldo devedor no crédito para abater neste mês.' : ' O pagamento será confirmado automaticamente (sem opção pendente) e reduzirá a dívida acumulada.'}
+            </div>
+          </div>
+        ` : ''}
+
+        ${f.type === 'EXPENSE' && !isCreditPayCat ? `
+          <label class="card" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;${f.isCredit ? 'border-color:#2455D6;background:#F4F7FF;' : ''}">
+            <div>
+              <div style="font-weight:700;font-size:14px;color:${f.isCredit ? '#1D4ED8' : 'var(--text)'}">💳 Despesa no crédito</div>
+              <div style="font-size:12px;color:var(--text-sec)">Não sai do saldo agora; entra em Despesas no Crédito e A pagar.</div>
+            </div>
+            <input id="txf-credit" type="checkbox" ${f.isCredit ? 'checked' : ''} style="width:20px;height:20px;accent-color:#1D4ED8" />
+          </label>
+        ` : ''}
+
+        <label class="card ${isCreditPayCat || f.isCredit ? 'locked-row' : ''}" style="padding:12px 14px;display:flex;align-items:center;gap:10px;cursor:pointer">
+          <input id="txf-pending" type="checkbox" ${f.isPending ? 'checked' : ''} ${isCreditPayCat || f.isCredit ? 'disabled' : ''} style="width:18px;height:18px;accent-color:var(--royal)" />
           <span style="font-weight:700;font-size:14px;flex:1">Pendente</span>
-          <span style="font-size:12px;color:var(--text-muted)">${f.type === 'EXPENSE' ? 'A pagar — fora dos totais' : 'A receber — fora dos totais'}</span>
+          <span style="font-size:12px;color:var(--text-muted)">
+            ${isCreditPayCat
+              ? 'Confirmado automaticamente'
+              : f.isCredit
+                ? 'Bloqueado (crédito já é realizado)'
+                : (f.type === 'EXPENSE' ? 'A pagar — fora dos totais' : 'A receber — fora dos totais')}
+          </span>
         </label>
 
-        ${isEdit ? `
+        ${isEdit && !isCreditPayCat && !f.isCredit ? `
           <button type="button" id="txf-quick-status" class="card" style="padding:12px 14px;display:flex;align-items:center;gap:10px;background:${f.isPending ? 'var(--green-soft)' : '#fff'};color:${f.isPending ? 'var(--green)' : 'var(--text)'};font-weight:700;font-size:13px">
             ${f.isPending
               ? (f.type === 'EXPENSE' ? '✓ Marcar como já pago (entrar nos totais)' : '✓ Marcar como já recebido (entrar nos totais)')
@@ -747,7 +884,7 @@
         ` : ''}
 
         <div class="field-group">
-          <label class="field-label" for="txf-amount">Valor</label>
+          <label class="field-label" for="txf-amount">${!isEdit && f.isRecurring && f.isCredit ? 'Valor da parcela' : 'Valor'}</label>
           <div class="input-wrap">
             <span class="amount-prefix">R$</span>
             <input id="txf-amount" class="input-control amount-input" inputmode="decimal" value="${esc(f.amountText)}" placeholder="0,00" required />
@@ -771,7 +908,7 @@
 
         <div class="field-group">
           <label class="field-label" for="txf-note">Nota</label>
-          <input id="txf-note" class="input-control" style="background:#fff" type="text" value="${esc(f.note)}" placeholder="Adicionar uma nota" />
+          <input id="txf-note" class="input-control" style="background:#fff" type="text" value="${esc(f.note)}" placeholder="${isCreditPayCat ? 'Ex.: Pagamento fatura cartão' : 'Adicionar uma nota'}" />
         </div>
 
         <div class="field-group">
@@ -779,18 +916,33 @@
           <input id="txf-date" class="input-control" style="background:#fff" type="date" value="${esc(f.dateIso)}" required />
         </div>
 
-        <label class="card" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;cursor:pointer">
-          <div>
-            <div style="font-weight:700;font-size:14px">Repetir todo mês</div>
-            <div style="font-size:12px;color:var(--text-muted)">Lançamento recorrente mensal</div>
+        ${!isCreditPayCat ? `
+          <div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:10px">
+            <label style="display:flex;align-items:center;justify-content:space-between;cursor:pointer">
+              <div>
+                <div style="font-weight:700;font-size:14px">${f.isCredit ? 'Parcelar compra (repetir mensalmente)' : 'Repetir todo mês'}</div>
+                <div style="font-size:12px;color:var(--text-muted)">${f.isCredit ? 'Gera parcelas mensais no crédito automaticamente' : 'Lançamento recorrente mensal'}</div>
+              </div>
+              <input id="txf-recurring" type="checkbox" ${f.isRecurring ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--royal)" />
+            </label>
+            ${!isEdit && f.isRecurring ? `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:8px;border-top:1px solid var(--border)">
+                <label for="txf-repeat-months" style="font-size:13px;font-weight:600;color:var(--text)">Quantidade de meses/parcelas</label>
+                <input id="txf-repeat-months" class="input-control" type="number" min="2" max="24" value="${repeatCount}" style="width:92px;height:38px;text-align:center;background:#fff;font-weight:700" />
+              </div>
+              ${previewCents > 0 ? `
+                <div style="font-size:12px;color:${f.isCredit ? '#1D4ED8' : 'var(--text-sec)'};font-weight:600">
+                  ${repeatCount}x de ${esc(D.formatBrl(previewCents))} · Total: ${esc(D.formatBrl(previewCents * repeatCount))}
+                </div>
+              ` : ''}
+            ` : ''}
           </div>
-          <input id="txf-recurring" type="checkbox" ${f.isRecurring ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--royal)" />
-        </label>
+        ` : ''}
 
         ${f.error ? `<div class="error-banner">${esc(f.error)}</div>` : ''}
 
         <button class="btn-yellow" id="txf-submit-btn" type="submit" ${f.saving ? 'disabled' : ''}>
-          ${f.saving ? 'Salvando...' : (isEdit ? 'Salvar alterações' : (f.type === 'EXPENSE' ? 'Adicionar despesa' : 'Adicionar receita'))}
+          ${f.saving ? 'Salvando...' : (isEdit ? 'Salvar alterações' : (isCreditPayCat ? 'Registrar pagamento de crédito' : (f.isCredit ? 'Adicionar despesa no crédito' : (f.type === 'EXPENSE' ? 'Adicionar despesa' : 'Adicionar receita'))))}
         </button>
 
         ${isEdit ? `
@@ -802,11 +954,11 @@
 
   // --- Screen 8: Reports (Interactive SVG Bar + Donut Charts) ---
   function renderReports() {
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const sum = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
     const series = [];
     for (let offset = -5; offset <= 0; offset++) {
       const ym = D.shiftMonth(ui.selectedMonth, offset);
-      const s = D.computeMonthSummary(store.transactions, ym);
+      const s = D.computeFinancialSnapshot(store.transactions, store.categories, ym);
       series.push({ ym, income: s.realizedIncome, expense: s.realizedExpense });
     }
     const maxCentsRaw = Math.max(0, ...series.map((p) => Math.max(p.income, p.expense)));
@@ -848,16 +1000,14 @@
       `;
     })() : '';
 
-    // Realized expenses by category
-    const byCatMap = new Map();
-    sum.monthTxs.filter((t) => t.type === 'EXPENSE' && !t.isPending).forEach((t) => {
-      byCatMap.set(t.categoryId, (byCatMap.get(t.categoryId) || 0) + t.amountCents);
-    });
-    const slices = Array.from(byCatMap.entries())
-      .map(([catId, total]) => ({
+    // Consumption by category (paid normal + credit purchases of the month; excludes CREDIT_PAYMENT)
+    const slices = Array.from(sum.consumptionByCat.entries())
+      .map(([catId, c]) => ({
         cat: catById(catId),
-        total,
-        pct: sum.realizedExpense > 0 ? Math.round((total / sum.realizedExpense) * 100) : 0
+        total: c.totalCents,
+        paid: c.paidCents,
+        credit: c.creditCents,
+        pct: sum.totalConsumption > 0 ? Math.round((c.totalCents / sum.totalConsumption) * 100) : 0
       }))
       .sort((a, b) => b.total - a.total);
 
@@ -865,7 +1015,7 @@
     const r = 68, circ = 2 * Math.PI * r;
     let offsetAcc = 0;
     const donutSegs = slices.map((s) => {
-      const frac = sum.realizedExpense > 0 ? s.total / sum.realizedExpense : 0;
+      const frac = sum.totalConsumption > 0 ? s.total / sum.totalConsumption : 0;
       const len = Math.max(1, frac * circ - (slices.length > 1 ? 2 : 0));
       const dashOffset = -offsetAcc;
       offsetAcc += frac * circ;
@@ -885,41 +1035,66 @@
 
       <div class="page-body">
         <div class="card">
-          <h3 style="font-size:16px;margin-bottom:12px">Últimos 6 meses</h3>
+          <h3 style="font-size:16px;margin-bottom:4px">Últimos 6 meses (fluxo de caixa)</h3>
+          <p class="text-sec" style="font-size:12px;margin:0 0 12px">Receitas e desembolsos reais (inclui pagamentos de crédito confirmados).</p>
           ${barTooltip}
           <svg viewBox="0 0 ${svgW} ${svgH}" style="width:100%;height:auto;display:block">${barsSvg}</svg>
           <div style="display:flex;justify-content:center;gap:20px;margin-top:8px;font-size:12px;color:var(--text-sec)">
             <span style="display:inline-flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:999px;background:var(--green);display:inline-block"></span>Receitas</span>
-            <span style="display:inline-flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:999px;background:var(--red);display:inline-block"></span>Despesas</span>
+            <span style="display:inline-flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:999px;background:var(--red);display:inline-block"></span>Despesas (caixa)</span>
           </div>
         </div>
 
         <div class="card">
-          <h3 style="font-size:16px;margin-bottom:14px">Despesas por categoria</h3>
+          <h3 style="font-size:16px;margin-bottom:4px">Consumo por categoria</h3>
+          <p class="text-sec" style="font-size:12px;margin:0 0 14px">Inclui despesas pagas + compras no crédito na categoria original.</p>
           ${slices.length ? `
             <div style="display:flex;justify-content:center;position:relative">
               <svg width="192" height="192" viewBox="0 0 192 192">
                 ${donutSegs}
-                <text x="96" y="88" text-anchor="middle" font-size="10.5" font-weight="700" fill="#8C96B2">${esc((selSlice ? selSlice.cat.name : 'TOTAL').toUpperCase())}</text>
-                <text x="96" y="109" text-anchor="middle" font-family="Outfit,sans-serif" font-size="17" font-weight="800" fill="#141C38">${esc(D.formatBrl(selSlice ? selSlice.total : sum.realizedExpense, { dropZeroCents: true }))}</text>
+                <text x="96" y="88" text-anchor="middle" font-size="10.5" font-weight="700" fill="#8C96B2">${esc((selSlice ? selSlice.cat.name : 'CONSUMO').toUpperCase())}</text>
+                <text x="96" y="109" text-anchor="middle" font-family="Outfit,sans-serif" font-size="17" font-weight="800" fill="#141C38">${esc(D.formatBrl(selSlice ? selSlice.total : sum.totalConsumption, { dropZeroCents: true }))}</text>
               </svg>
             </div>
             <div style="display:flex;flex-direction:column;gap:6px;margin-top:12px">
               ${slices.map((s) => `
                 <button data-donut-cat="${s.cat.id}" style="display:flex;align-items:center;gap:10px;padding:7px 8px;border-radius:10px;background:${ui.reportDonutCatId === s.cat.id ? 'var(--surface-var)' : 'transparent'};text-align:left">
                   <span style="width:10px;height:10px;border-radius:999px;background:${esc(s.cat.color)};flex-shrink:0"></span>
-                  <span style="flex:1;font-size:14px;font-weight:${ui.reportDonutCatId === s.cat.id ? '700' : '500'}">${esc(s.cat.name)}</span>
+                  <span style="flex:1;min-width:0">
+                    <span style="display:block;font-size:14px;font-weight:${ui.reportDonutCatId === s.cat.id ? '700' : '500'}">${esc(s.cat.name)}</span>
+                    ${s.credit > 0 ? `<span style="display:block;font-size:11px;color:#1D4ED8">Crédito: ${esc(D.formatBrl(s.credit, { dropZeroCents: true }))}</span>` : ''}
+                  </span>
                   <span style="width:38px;font-size:12px;color:var(--text-muted)">${s.pct}%</span>
                   <span style="font-size:14px;font-weight:700">${esc(D.formatBrl(s.total))}</span>
                 </button>
               `).join('')}
             </div>
-          ` : `<p class="text-sec" style="font-size:13px;text-align:center;margin:14px 0">Nenhuma despesa paga neste mês. Lançamentos pendentes não entram nos gráficos.</p>`}
+          ` : `<p class="text-sec" style="font-size:13px;text-align:center;margin:14px 0">Nenhuma despesa registrada neste mês. Lançamentos pendentes não entram nos gráficos.</p>`}
+        </div>
+
+        <div class="card">
+          <h3 style="font-size:16px">💳 Resumo do Crédito</h3>
+          <p class="text-sec" style="font-size:12px;margin:4px 0 12px">Evolução da dívida de crédito e compromissos futuros.</p>
+          <div class="grid-2">
+            <div style="background:#EFF4FF;border-radius:12px;padding:10px">
+              <div style="font-size:11px;font-weight:700;color:#1D4ED8">Dívida acumulada</div>
+              <div class="display-font" style="font-size:17px;font-weight:800;color:#1E3A8A;margin-top:2px">${esc(D.formatBrl(sum.creditDebt))}</div>
+            </div>
+            <div style="background:#EEF2FF;border-radius:12px;padding:10px">
+              <div style="font-size:11px;font-weight:700;color:#4338CA">Parcelas futuras</div>
+              <div class="display-font" style="font-size:17px;font-weight:800;color:#312E81;margin-top:2px">${esc(D.formatBrl(sum.creditFutureInstallments))}</div>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-sec);margin-top:10px">
+            <span>Anterior: <b>${esc(D.formatBrl(sum.creditPreviousBalance, { dropZeroCents: true }))}</b></span>
+            <span>Novo: <b>${esc(D.formatBrl(sum.creditMonthNew, { dropZeroCents: true }))}</b></span>
+            <span>Pago: <b class="text-green">${esc(D.formatBrl(sum.creditMonthPaid, { dropZeroCents: true }))}</b></span>
+          </div>
         </div>
 
         <div class="card">
           <h3 style="font-size:16px">Pendentes no mês</h3>
-          <p class="text-sec" style="font-size:12px;margin:4px 0 12px">Valores previstos que ainda não entraram nos gráficos e totais acima.</p>
+          <p class="text-sec" style="font-size:12px;margin:4px 0 12px">A pagar já inclui a dívida acumulada no crédito (${esc(D.formatBrl(sum.creditDebt))}).</p>
           <div class="grid-2">
             <div style="background:var(--green-soft);border-radius:14px;padding:12px">
               <div style="font-size:11px;font-weight:700;color:var(--green)">A receber</div>
@@ -954,11 +1129,7 @@
 
   // --- Screen 9: Limits ---
   function renderLimits() {
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
-    const paidByCat = new Map();
-    sum.monthTxs.filter((t) => t.type === 'EXPENSE' && !t.isPending).forEach((t) => {
-      paidByCat.set(t.categoryId, (paidByCat.get(t.categoryId) || 0) + t.amountCents);
-    });
+    const snap = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
     const monthLower = D.MONTHS[ui.selectedMonth.month - 1].toLowerCase();
     const expCats = store.categories.filter((c) => c.type === 'EXPENSE' || c.type === 'BOTH');
     const usedIds = new Set(store.limits.map((l) => l.categoryId));
@@ -973,7 +1144,7 @@
             <button class="icon-btn-light" data-back="1" aria-label="Voltar">${svgBack()}</button>
             <div>
               <h2 style="font-size:23px">Limites de despesas</h2>
-              <p class="header-subtitle">Quanto você quer gastar por categoria em ${esc(monthLower)}. Só contam as despesas já pagas — lançamentos pendentes ficam de fora.</p>
+              <p class="header-subtitle">Controle o consumo em ${esc(monthLower)} (despesas pagas + compras no crédito). Na categoria Despesas no Crédito, o limite acompanha a dívida acumulada.</p>
             </div>
           </div>
         </div>
@@ -982,11 +1153,17 @@
       <div class="page-body">
         ${store.limits.map((lim) => {
           const cat = catById(lim.categoryId);
-          const spent = paidByCat.get(lim.categoryId) || 0;
+          const isCreditCat = D.isCreditPaymentCategory(cat);
+          const c = snap.consumptionByCat.get(lim.categoryId) || { paidCents: 0, creditCents: 0, totalCents: 0 };
+          const spent = isCreditCat ? snap.creditDebt : c.totalCents;
+          const avail = Math.max(0, lim.limitCents - spent);
           const pct = lim.limitCents > 0 ? Math.round((spent / lim.limitCents) * 100) : 0;
           const exceeded = spent > lim.limitCents;
           const warn = pct >= 80;
-          const barColor = exceeded ? 'var(--red)' : warn ? 'var(--amber)' : 'var(--green)';
+          const barColor = exceeded ? 'var(--red)' : warn ? 'var(--amber)' : (isCreditCat ? '#2455D6' : 'var(--green)');
+          const paidPct = !isCreditCat && lim.limitCents > 0 ? Math.min(100, (c.paidCents / lim.limitCents) * 100) : 0;
+          const creditPct = !isCreditCat && lim.limitCents > 0 ? Math.min(100 - paidPct, (c.creditCents / lim.limitCents) * 100) : 0;
+          const showDual = !isCreditCat && c.creditCents > 0 && !exceeded && !warn;
           return `
             <div class="card">
               <div style="display:flex;align-items:center;gap:12px">
@@ -994,22 +1171,37 @@
                   ${D.renderIconSvg(cat.iconKey, 19, cat.color)}
                 </span>
                 <div style="flex:1;min-width:0">
-                  <div style="font-weight:700;font-size:14px">${esc(cat.name)}</div>
+                  <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span>${esc(cat.name)}</span>
+                    ${isCreditCat ? `<span class="credit-chip">Dívida acumulada</span>` : ''}
+                  </div>
                   <div class="text-sec" style="font-size:12px">${esc(D.formatBrl(spent))} de ${esc(D.formatBrl(lim.limitCents))}</div>
                 </div>
                 <span style="font-weight:800;font-size:14px;color:${barColor}">${pct}%</span>
                 <button style="color:var(--royal);padding:6px;font-weight:700" data-edit-limit="${lim.categoryId}" aria-label="Editar limite">✎</button>
                 <button style="color:var(--text-muted);padding:6px" data-del-limit="${lim.categoryId}" aria-label="Excluir limite">🗑</button>
               </div>
-              <div class="progress-track" style="margin-top:10px">
-                <div class="progress-fill" style="width:${Math.min(100, pct)}%;background:${barColor}"></div>
+              ${showDual ? `
+                <div class="progress-track dual" style="margin-top:10px">
+                  <div class="progress-fill" style="width:${paidPct}%;background:var(--green);border-radius:999px 0 0 999px"></div>
+                  <div class="progress-fill-credit" style="width:${creditPct}%;border-radius:0 999px 999px 0"></div>
+                </div>
+              ` : `
+                <div class="progress-track" style="margin-top:10px">
+                  <div class="progress-fill" style="width:${Math.min(100, pct)}%;background:${barColor}"></div>
+                </div>
+              `}
+              <div style="font-size:11.5px;color:var(--text-sec);margin-top:8px">
+                ${isCreditCat
+                  ? `Teto pessoal da dívida no crédito · Disponível: <b>${esc(D.formatBrl(avail))}</b>`
+                  : `Realizadas: <b>${esc(D.formatBrl(c.paidCents, { dropZeroCents: true }))}</b> · Crédito: <b style="color:#1D4ED8">${esc(D.formatBrl(c.creditCents, { dropZeroCents: true }))}</b> · Disponível: <b>${esc(D.formatBrl(avail, { dropZeroCents: true }))}</b>`}
               </div>
               ${warn ? `
                 <div class="amber-banner" style="margin-top:10px">
                   <span style="color:var(--amber);font-weight:800">⚠</span>
                   <span>${exceeded
-                    ? `Você ultrapassou o limite desta categoria (${pct}%).`
-                    : `Você já usou ${pct}% do limite desta categoria.`}</span>
+                    ? (isCreditCat ? `Sua dívida no crédito ultrapassou o limite definido (${pct}%).` : `Você ultrapassou o limite desta categoria (${pct}%).`)
+                    : (isCreditCat ? `Sua dívida no crédito já atingiu ${pct}% do limite.` : `Você já usou ${pct}% do limite desta categoria.`)}</span>
                 </div>
               ` : ''}
             </div>
@@ -1022,7 +1214,7 @@
             <div class="field-group">
               <label class="field-label" for="lim-cat">Categoria</label>
               <select id="lim-cat" class="input-control">
-                ${dropdownCats.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}
+                ${dropdownCats.map((c) => `<option value="${c.id}">${esc(c.name)}${D.isCreditPaymentCategory(c) ? ' (Dívida acumulada)' : ''}</option>`).join('')}
               </select>
             </div>
             <div class="field-group">
@@ -1120,18 +1312,20 @@
 
   function catFormHtml(prefix, state) {
     const typeOpts = [['EXPENSE', 'Despesa'], ['INCOME', 'Receita'], ['BOTH', 'Ambas']];
+    const isSys = Boolean(state.isSystem);
     return `
       <div class="field-group">
         <label class="field-label" for="${prefix}-name">Nome</label>
         <input id="${prefix}-name" class="input-control" value="${esc(state.name)}" placeholder="Ex.: Assinaturas" required />
       </div>
       <div class="field-group">
-        <label class="field-label">Tipo</label>
-        <div class="seg-box">
+        <label class="field-label">Tipo ${isSys ? '<span class="system-chip">🔒 Fixo em Despesa</span>' : ''}</label>
+        <div class="seg-box" style="${isSys ? 'opacity:0.65' : ''}">
           ${typeOpts.map(([k, lbl]) => `
-            <button type="button" class="seg-btn ${state.type === k ? 'royal-active' : ''}" data-${prefix}-type="${k}">${lbl}</button>
+            <button type="button" class="seg-btn ${state.type === k ? 'royal-active' : ''}" data-${prefix}-type="${k}" ${isSys ? 'disabled' : ''}>${lbl}</button>
           `).join('')}
         </div>
+        ${isSys ? `<div style="font-size:11.5px;color:var(--text-sec)">Categoria especial do sistema usada para pagamentos da fatura/dívida de crédito.</div>` : ''}
       </div>
       <div class="field-group">
         <label class="field-label">Ícone (${D.ICONS.length} opções)</label>
@@ -1207,8 +1401,10 @@
 
         ${filtered.length ? filtered.map((cat) => {
           const count = store.transactions.filter((t) => t.categoryId === cat.id).length;
+          const isSys = Boolean(cat.isSystem);
           const typeLabel = cat.type === 'EXPENSE' ? 'Despesa' : cat.type === 'INCOME' ? 'Receita' : 'Ambas';
           const parts = [typeLabel];
+          if (isSys) parts.push('Categoria especial do sistema');
           if (count > 0) parts.push(`${count} lançamento${count > 1 ? 's' : ''}`);
           if (limitSet.has(cat.id)) parts.push('com limite');
           return `
@@ -1217,11 +1413,16 @@
                 ${D.renderIconSvg(cat.iconKey, 19, cat.color)}
               </span>
               <div style="flex:1;min-width:0">
-                <div style="font-weight:700;font-size:14px">${esc(cat.name)}</div>
+                <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span>${esc(cat.name)}</span>
+                  ${isSys ? `<span class="system-chip">🔒 Sistema</span>` : ''}
+                </div>
                 <div class="text-sec" style="font-size:12px">${esc(parts.join(' · '))}</div>
               </div>
               <button style="color:var(--royal);padding:6px;font-weight:700" data-edit-cat="${cat.id}" aria-label="Editar ${esc(cat.name)}">✎</button>
-              <button style="color:${count === 0 ? 'var(--red)' : 'var(--border)'};padding:6px" data-del-cat="${cat.id}" aria-label="Excluir ${esc(cat.name)}">🗑</button>
+              ${isSys
+                ? `<span style="color:var(--text-muted);padding:6px;font-size:14px" title="Categoria protegida do sistema">🔒</span>`
+                : `<button style="color:${count === 0 ? 'var(--red)' : 'var(--border)'};padding:6px" data-del-cat="${cat.id}" aria-label="Excluir ${esc(cat.name)}">🗑</button>`}
             </div>
           `;
         }).join('') : `
@@ -1819,6 +2020,12 @@
         navigate('transactions');
       });
     }
+    const homePayCredit = document.getElementById('home-pay-credit-btn');
+    if (homePayCredit) {
+      homePayCredit.addEventListener('click', () => {
+        navigate('add_tx', { presetCreditPayment: true });
+      });
+    }
     const homeAll = document.getElementById('home-view-all');
     if (homeAll) {
       homeAll.addEventListener('click', () => {
@@ -1849,18 +2056,84 @@
     const txForm = document.getElementById('tx-form');
     if (txForm) {
       const syncTxInputs = () => {
-        ui.txForm.amountText = document.getElementById('txf-amount').value;
-        ui.txForm.note = document.getElementById('txf-note').value;
-        ui.txForm.dateIso = document.getElementById('txf-date').value;
-        ui.txForm.isPending = document.getElementById('txf-pending').checked;
-        ui.txForm.isRecurring = document.getElementById('txf-recurring').checked;
+        ui.txForm.amountText = document.getElementById('txf-amount')?.value || '';
+        ui.txForm.note = document.getElementById('txf-note')?.value || '';
+        ui.txForm.dateIso = document.getElementById('txf-date')?.value || ui.txForm.dateIso;
+        const pendEl = document.getElementById('txf-pending');
+        if (pendEl && !pendEl.disabled) ui.txForm.isPending = pendEl.checked;
+        const credEl = document.getElementById('txf-credit');
+        if (credEl) ui.txForm.isCredit = credEl.checked;
+        const recEl = document.getElementById('txf-recurring');
+        if (recEl) ui.txForm.isRecurring = recEl.checked;
+        const repEl = document.getElementById('txf-repeat-months');
+        if (repEl) ui.txForm.repeatMonths = Math.max(2, Math.min(24, Number(repEl.value) || 2));
       };
       document.querySelectorAll('[data-txform-type]').forEach((b) => {
-        b.addEventListener('click', () => { syncTxInputs(); ui.txForm.type = b.dataset.txformType; render(); });
+        b.addEventListener('click', () => {
+          syncTxInputs();
+          ui.txForm.type = b.dataset.txformType;
+          if (ui.txForm.type === 'INCOME') ui.txForm.isCredit = false;
+          ui.txForm.error = '';
+          render();
+        });
       });
       document.querySelectorAll('[data-txform-cat]').forEach((b) => {
-        b.addEventListener('click', () => { syncTxInputs(); ui.txForm.categoryId = Number(b.dataset.txformCat); render(); });
+        b.addEventListener('click', () => {
+          syncTxInputs();
+          ui.txForm.categoryId = Number(b.dataset.txformCat);
+          const picked = catById(ui.txForm.categoryId);
+          if (D.isCreditPaymentCategory(picked)) {
+            ui.txForm.isCredit = false;
+            ui.txForm.isPending = false;
+            ui.txForm.isRecurring = false;
+            ui.txForm.repeatMonths = 1;
+          }
+          ui.txForm.error = '';
+          render();
+        });
       });
+      const txfCreditEl = document.getElementById('txf-credit');
+      if (txfCreditEl) {
+        txfCreditEl.addEventListener('change', () => {
+          syncTxInputs();
+          if (ui.txForm.isCredit) ui.txForm.isPending = false;
+          ui.txForm.error = '';
+          render();
+        });
+      }
+      const txfRecEl = document.getElementById('txf-recurring');
+      if (txfRecEl) {
+        txfRecEl.addEventListener('change', () => {
+          syncTxInputs();
+          if (ui.txForm.isRecurring && (!ui.txForm.repeatMonths || ui.txForm.repeatMonths < 2)) {
+            ui.txForm.repeatMonths = 2;
+          }
+          render();
+        });
+      }
+      const txfRepEl = document.getElementById('txf-repeat-months');
+      if (txfRepEl) {
+        txfRepEl.addEventListener('change', () => { syncTxInputs(); render(); });
+      }
+      const txfDateEl = document.getElementById('txf-date');
+      if (txfDateEl) {
+        txfDateEl.addEventListener('change', () => {
+          syncTxInputs();
+          if (D.isCreditPaymentCategory(catById(ui.txForm.categoryId))) render();
+        });
+      }
+      const fillDebtBtn = document.getElementById('txf-fill-debt');
+      if (fillDebtBtn) {
+        fillDebtBtn.addEventListener('click', () => {
+          syncTxInputs();
+          const [dy, dm] = (ui.txForm.dateIso || '').split('-').map(Number);
+          const txsForDebt = ui.editTxId ? store.transactions.filter((t) => t.id !== ui.editTxId) : store.transactions;
+          const snap = D.computeFinancialSnapshot(txsForDebt, store.categories, { year: dy || ui.selectedMonth.year, month: dm || ui.selectedMonth.month });
+          ui.txForm.amountText = (snap.creditDebt / 100).toFixed(2).replace('.', ',');
+          ui.txForm.error = '';
+          render();
+        });
+      }
       const qs = document.getElementById('txf-quick-status');
       if (qs) qs.addEventListener('click', () => { syncTxInputs(); ui.txForm.isPending = !ui.txForm.isPending; render(); });
 
@@ -1888,6 +2161,7 @@
               return;
             }
             store.transactions = store.transactions.filter((t) => t.id !== ui.editTxId);
+            await refreshAutoNotifications();
             D.saveStore(store);
             closeModal();
             showToast('Lançamento excluído.');
@@ -1911,10 +2185,29 @@
           render();
           return;
         }
+        const selectedCat = catById(ui.txForm.categoryId);
+        const isCreditPayCat = D.isCreditPaymentCategory(selectedCat);
+        const [y, m, d] = ui.txForm.dateIso.split('-').map(Number);
+
+        if (ui.txForm.type === 'INCOME') ui.txForm.isCredit = false;
+        if (isCreditPayCat) {
+          ui.txForm.isCredit = false;
+          ui.txForm.isPending = false;
+          ui.txForm.isRecurring = false;
+          const txsForDebt = ui.editTxId ? store.transactions.filter((t) => t.id !== ui.editTxId) : store.transactions;
+          const debtSnap = D.computeFinancialSnapshot(txsForDebt, store.categories, { year: y, month: m });
+          if (cents > debtSnap.creditDebt) {
+            ui.txForm.error = `O pagamento (${D.formatBrl(cents)}) excede a dívida acumulada no crédito disponível até ${D.MONTHS[m - 1]}/${y} (${D.formatBrl(debtSnap.creditDebt)}).`;
+            render();
+            return;
+          }
+        } else if (ui.txForm.isCredit) {
+          ui.txForm.isPending = false;
+        }
+
         const userId = await getActiveUserId();
         if (!userId) return;
 
-        const [y, m, d] = ui.txForm.dateIso.split('-').map(Number);
         ui.txForm.saving = true;
         ui.txForm.error = '';
         render();
@@ -1928,6 +2221,7 @@
               note: ui.txForm.note.trim(),
               year: y, month: m, day: d,
               isPending: ui.txForm.isPending,
+              isCredit: Boolean(ui.txForm.isCredit),
               isRecurring: ui.txForm.isRecurring
             });
             if (error) {
@@ -1941,29 +2235,30 @@
             else store.transactions.unshift(updated);
             showToast('Transação atualizada.');
           } else {
-            const items = [{
-              type: ui.txForm.type,
-              amountCents: cents,
-              categoryId: ui.txForm.categoryId,
-              note: ui.txForm.note.trim(),
-              year: y, month: m, day: d,
-              isPending: ui.txForm.isPending,
-              isRecurring: ui.txForm.isRecurring
-            }];
-            if (ui.txForm.isRecurring) {
-              for (let off = 1; off <= 2; off++) {
-                const nxt = D.shiftMonth({ year: y, month: m }, off);
-                const maxDay = new Date(nxt.year, nxt.month, 0).getDate();
-                items.push({
-                  type: ui.txForm.type,
-                  amountCents: cents,
-                  categoryId: ui.txForm.categoryId,
-                  note: ui.txForm.note.trim(),
-                  year: nxt.year, month: nxt.month, day: Math.min(d, maxDay),
-                  isPending: true,
-                  isRecurring: true
-                });
-              }
+            const totalMonths = ui.txForm.isRecurring
+              ? Math.max(2, Math.min(24, Number(ui.txForm.repeatMonths) || 2))
+              : 1;
+            const groupId = totalMonths > 1 ? D.generateUuid() : null;
+            const items = [];
+            for (let i = 0; i < totalMonths; i++) {
+              const nxt = i === 0 ? { year: y, month: m } : D.shiftMonth({ year: y, month: m }, i);
+              const maxDay = new Date(nxt.year, nxt.month, 0).getDate();
+              const isCred = Boolean(ui.txForm.isCredit);
+              items.push({
+                type: ui.txForm.type,
+                amountCents: cents,
+                categoryId: ui.txForm.categoryId,
+                note: ui.txForm.note.trim(),
+                year: nxt.year,
+                month: nxt.month,
+                day: Math.min(d, maxDay),
+                isPending: isCred ? false : (i === 0 ? ui.txForm.isPending : true),
+                isCredit: isCred,
+                isRecurring: totalMonths > 1 || ui.txForm.isRecurring,
+                recurrenceGroupId: groupId,
+                installmentNumber: totalMonths > 1 ? i + 1 : null,
+                totalInstallments: totalMonths > 1 ? totalMonths : null
+              });
             }
             const { data: inserted, error } = await SB.createTransactions(userId, items);
             if (error) {
@@ -1973,9 +2268,16 @@
               return;
             }
             store.transactions.unshift(...inserted);
-            showToast(ui.txForm.type === 'EXPENSE' ? 'Despesa adicionada.' : 'Receita adicionada.');
+            showToast(
+              isCreditPayCat
+                ? 'Pagamento de crédito registrado.'
+                : ui.txForm.isCredit
+                  ? (totalMonths > 1 ? `Compra parcelada em ${totalMonths}x no crédito adicionada.` : 'Despesa no crédito adicionada.')
+                  : (ui.txForm.type === 'EXPENSE' ? 'Despesa adicionada.' : 'Receita adicionada.')
+            );
           }
           ui.selectedMonth = { year: y, month: m };
+          await refreshAutoNotifications();
           D.saveStore(store);
           navigate('home');
         } catch (ex) {
@@ -2017,6 +2319,7 @@
         const idx = store.limits.findIndex((l) => l.categoryId === catId);
         if (idx >= 0) store.limits[idx] = saved;
         else store.limits.push(saved);
+        await refreshAutoNotifications();
         D.saveStore(store);
         showToast('Limite salvo com sucesso.');
         render();
@@ -2190,6 +2493,8 @@
     document.querySelectorAll('[data-del-cat]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const id = Number(btn.dataset.delCat);
+        const cat = store.categories.find((c) => c.id === id);
+        if (cat?.isSystem) { showToast('A categoria especial do sistema não pode ser excluída.'); return; }
         const inUse = store.transactions.filter((t) => t.categoryId === id).length;
         if (inUse > 0) { showToast(`Categoria em uso por ${inUse} lançamento(s).`); return; }
         const { error } = await SB.deleteCategory(id);
@@ -2216,7 +2521,10 @@
             </div>
           `);
           const syncDraft = () => { draft.name = document.getElementById('editcat-name').value; };
-          document.querySelectorAll('[data-editcat-type]').forEach((b) => b.addEventListener('click', () => { syncDraft(); draft.type = b.dataset.editcatType; draft.error = ''; paintEditModal(); }));
+          document.querySelectorAll('[data-editcat-type]').forEach((b) => b.addEventListener('click', () => {
+            if (draft.isSystem) return;
+            syncDraft(); draft.type = b.dataset.editcatType; draft.error = ''; paintEditModal();
+          }));
           document.querySelectorAll('[data-editcat-icon]').forEach((b) => b.addEventListener('click', () => { syncDraft(); draft.iconKey = b.dataset.editcatIcon; paintEditModal(); }));
           document.querySelectorAll('[data-editcat-color]').forEach((b) => b.addEventListener('click', () => { syncDraft(); draft.color = b.dataset.editcatColor; paintEditModal(); }));
           document.getElementById('editcat-custom-color').addEventListener('input', (e) => { syncDraft(); draft.color = e.target.value; paintEditModal(); });
@@ -2230,7 +2538,7 @@
             saveBtn.textContent = 'Salvando...';
             const { data: updated, error } = await SB.updateCategory(cat.id, {
               name: trimmed,
-              type: draft.type,
+              type: draft.isSystem ? 'EXPENSE' : draft.type,
               iconKey: draft.iconKey,
               color: draft.color
             });

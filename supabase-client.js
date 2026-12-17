@@ -118,6 +118,8 @@ window.CareSupabase = (() => {
       color: row.color || '#64748B',
       description: row.description || '',
       isActive: row.is_active !== false,
+      isSystem: Boolean(row.is_system),
+      systemCode: row.system_code || null,
       sortOrder: Number(row.sort_order ?? 0)
     };
   }
@@ -134,7 +136,12 @@ window.CareSupabase = (() => {
       month,
       day,
       isPending: Boolean(row.is_pending),
-      isRecurring: Boolean(row.is_recurring)
+      isRecurring: Boolean(row.is_recurring),
+      isCredit: Boolean(row.is_credit),
+      paidOn: row.paid_on || null,
+      recurrenceGroupId: row.recurrence_group_id || null,
+      installmentNumber: row.installment_number != null ? Number(row.installment_number) : null,
+      totalInstallments: row.total_installments != null ? Number(row.total_installments) : null
     };
   }
 
@@ -359,7 +366,7 @@ window.CareSupabase = (() => {
 
   // --- Categories CRUD ---
 
-  const CATEGORY_SELECT = 'id, name, type, icon_key, color, description, is_active, sort_order';
+  const CATEGORY_SELECT = 'id, name, type, icon_key, color, description, is_active, is_system, system_code, sort_order';
 
   async function fetchCategories() {
     const sb = requireClient();
@@ -436,11 +443,13 @@ window.CareSupabase = (() => {
 
   // --- Transactions CRUD ---
 
+  const TRANSACTION_SELECT = 'id, category_id, type, amount_cents, note, occurred_on, is_pending, is_recurring, is_credit, paid_on, recurrence_group_id, installment_number, total_installments';
+
   async function fetchTransactions() {
     const sb = requireClient();
     const { data, error } = await sb
       .from('transactions')
-      .select('id, category_id, type, amount_cents, note, occurred_on, is_pending, is_recurring')
+      .select(TRANSACTION_SELECT)
       .order('occurred_on', { ascending: false })
       .order('id', { ascending: false });
     if (error) return { data: null, error: translateDbError(error) };
@@ -449,26 +458,41 @@ window.CareSupabase = (() => {
 
   async function createTransactions(userId, items) {
     const sb = requireClient();
-    const payload = items.map((t) => ({
-      user_id: userId,
-      category_id: t.categoryId,
-      type: t.type,
-      amount_cents: t.amountCents,
-      note: t.note || '',
-      occurred_on: toIsoDate(t.year, t.month, t.day),
-      is_pending: Boolean(t.isPending),
-      is_recurring: Boolean(t.isRecurring)
-    }));
+    const payload = items.map((t) => {
+      const occurredOn = toIsoDate(t.year, t.month, t.day);
+      const isCredit = Boolean(t.isCredit);
+      const isPending = isCredit ? false : Boolean(t.isPending);
+      const paidOn = isCredit || isPending ? null : (t.paidOn || occurredOn);
+      return {
+        user_id: userId,
+        category_id: t.categoryId,
+        type: t.type,
+        amount_cents: t.amountCents,
+        note: t.note || '',
+        occurred_on: occurredOn,
+        is_pending: isPending,
+        is_recurring: Boolean(t.isRecurring),
+        is_credit: isCredit,
+        paid_on: paidOn,
+        recurrence_group_id: t.recurrenceGroupId || null,
+        installment_number: t.installmentNumber ?? null,
+        total_installments: t.totalInstallments ?? null
+      };
+    });
     const { data, error } = await sb
       .from('transactions')
       .insert(payload)
-      .select('id, category_id, type, amount_cents, note, occurred_on, is_pending, is_recurring');
+      .select(TRANSACTION_SELECT);
     if (error) return { data: null, error: translateDbError(error) };
     return { data: (data || []).map(mapTransactionRow), error: null };
   }
 
   async function updateTransaction(id, t) {
     const sb = requireClient();
+    const occurredOn = toIsoDate(t.year, t.month, t.day);
+    const isCredit = Boolean(t.isCredit);
+    const isPending = isCredit ? false : Boolean(t.isPending);
+    const paidOn = isCredit || isPending ? null : (t.paidOn || occurredOn);
     const { data, error } = await sb
       .from('transactions')
       .update({
@@ -476,12 +500,14 @@ window.CareSupabase = (() => {
         type: t.type,
         amount_cents: t.amountCents,
         note: t.note || '',
-        occurred_on: toIsoDate(t.year, t.month, t.day),
-        is_pending: Boolean(t.isPending),
-        is_recurring: Boolean(t.isRecurring)
+        occurred_on: occurredOn,
+        is_pending: isPending,
+        is_recurring: Boolean(t.isRecurring),
+        is_credit: isCredit,
+        paid_on: paidOn
       })
       .eq('id', id)
-      .select('id, category_id, type, amount_cents, note, occurred_on, is_pending, is_recurring')
+      .select(TRANSACTION_SELECT)
       .single();
     if (error) return { data: null, error: translateDbError(error) };
     return { data: mapTransactionRow(data), error: null };
@@ -658,18 +684,14 @@ window.CareSupabase = (() => {
       }
     }
 
-    // 2. Category limits at >= 80% or >= 100% in the current month
-    const curSummary = D.computeMonthSummary(transactions, { year: todayYear, month: todayMonth });
-    const spentByCat = new Map();
-    curSummary.monthTxs
-      .filter((t) => t.type === 'EXPENSE' && !t.isPending)
-      .forEach((t) => {
-        spentByCat.set(t.categoryId, (spentByCat.get(t.categoryId) || 0) + t.amountCents);
-      });
-
+    // 2. Category limits at >= 80% or >= 100% in the current month (common = paid+credit; CREDIT_PAYMENT = accumulated debt)
+    const curSnap = D.computeFinancialSnapshot(transactions, categories, { year: todayYear, month: todayMonth });
     const monthName = D.MONTHS[todayMonth - 1];
     for (const lim of limits) {
-      const spent = spentByCat.get(lim.categoryId) || 0;
+      const isCreditLim = curSnap.creditCatId && lim.categoryId === curSnap.creditCatId;
+      const spent = isCreditLim
+        ? curSnap.creditDebt
+        : (curSnap.consumptionByCat.get(lim.categoryId)?.totalCents || 0);
       const pct = lim.limitCents > 0 ? Math.round((spent / lim.limitCents) * 100) : 0;
       if (pct >= 80) {
         const exceeded = pct >= 100;
@@ -682,7 +704,9 @@ window.CareSupabase = (() => {
           title: exceeded
             ? `Limite ultrapassado · ${catName} (${pct}%)`
             : `No limite · ${catName} (${pct}%)`,
-          content: `${D.formatBrl(spent)} de ${D.formatBrl(lim.limitCents)} em ${monthName} ${todayYear}`,
+          content: isCreditLim
+            ? `Dívida acumulada: ${D.formatBrl(spent)} de ${D.formatBrl(lim.limitCents)} até ${monthName} ${todayYear}`
+            : `${D.formatBrl(spent)} de ${D.formatBrl(lim.limitCents)} em ${monthName} ${todayYear}`,
           dueDate: null,
           transactionId: null,
           categoryId: lim.categoryId

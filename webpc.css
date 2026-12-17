@@ -795,6 +795,75 @@ body.layout-webpc .wp-badge-done { background: #16A34A; color: #FFFFFF; }
 body.layout-webpc .wp-badge-expense { background: #FEE2E2; color: #DC2626; }
 body.layout-webpc .wp-badge-income { background: #DCFCE7; color: #15803D; }
 body.layout-webpc .wp-badge-both { background: #E0E7FF; color: #1D35A8; }
+body.layout-webpc .wp-badge-credit { background: #E8F0FE; color: #1D4ED8; border: 1px solid #BFDBFE; }
+body.layout-webpc .wp-badge-credit-future { background: #EEF2FF; color: #4338CA; border: 1px solid #C7D2FE; }
+body.layout-webpc .wp-badge-system { background: #EFF4FF; color: #1D35A8; border: 1px solid #C7D7FE; font-size: 11px; padding: 2px 8px; }
+body.layout-webpc .wp-row-credit td:first-child { box-shadow: inset 4px 0 0 #2455D6; }
+
+/* Credit Summary Card on WebPC Dashboard */
+body.layout-webpc .wp-credit-card {
+  background: linear-gradient(135deg, #132A86 0%, #1E44C4 58%, #2857DF 100%);
+  color: #FFFFFF;
+  border-radius: 16px;
+  padding: 18px 22px;
+  box-shadow: 0 6px 20px rgba(16, 40, 128, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+body.layout-webpc .wp-credit-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+body.layout-webpc .wp-credit-pay-btn {
+  height: 38px;
+  padding: 0 16px;
+  border-radius: 10px;
+  background: #F4C424;
+  color: #131D42;
+  font-weight: 800;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
+}
+body.layout-webpc .wp-credit-pay-btn:hover { background: #EAB818; }
+body.layout-webpc .wp-credit-metrics {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+body.layout-webpc .wp-credit-metric {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+body.layout-webpc .wp-credit-metric.total {
+  background: rgba(244, 196, 36, 0.16);
+  border-color: rgba(244, 196, 36, 0.45);
+}
+body.layout-webpc .wp-credit-metric-lbl {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.82);
+  font-weight: 600;
+}
+body.layout-webpc .wp-credit-metric-val {
+  font-family: 'Outfit', sans-serif;
+  font-size: 16px;
+  font-weight: 800;
+  margin-top: 3px;
+}
+@media (max-width: 1180px) {
+  body.layout-webpc .wp-credit-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  body.layout-webpc .wp-credit-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
 body.layout-webpc .wp-pagination {
   display: flex;

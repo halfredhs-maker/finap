@@ -1,13 +1,13 @@
-const CACHE_NAME = 'care-finances-pwa-v1.3.1';
+const CACHE_NAME = 'care-finances-pwa-v1.4.0';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css?v=1.3.1',
-  './webpc.css?v=1.3.1',
-  './supabase-client.js?v=1.3.1',
-  './data.js?v=1.3.1',
-  './webpc.js?v=1.3.1',
-  './app.js?v=1.3.1',
+  './styles.css?v=1.4.0',
+  './webpc.css?v=1.4.0',
+  './supabase-client.js?v=1.4.0',
+  './data.js?v=1.4.0',
+  './webpc.js?v=1.4.0',
+  './app.js?v=1.4.0',
   './icon.svg',
   './manifest.webmanifest'
 ];

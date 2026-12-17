@@ -107,14 +107,19 @@ window.CareWebPC = (() => {
 
   function exportTransactionsCsv(ctx, list, filename = 'care-finances-transacoes.csv') {
     const { D, catById } = ctx;
-    const header = ['Data', 'Tipo', 'Status', 'Categoria', 'Nota', 'Valor (R$)'];
+    const header = ['Data', 'Tipo', 'Status', 'Crédito', 'Parcela', 'Categoria', 'Nota', 'Valor (R$)'];
     const rows = list.map((t) => {
       const cat = catById(t.categoryId);
       const val = ((t.type === 'EXPENSE' ? -t.amountCents : t.amountCents) / 100).toFixed(2).replace('.', ',');
+      const statusLabel = t.isCredit
+        ? (D.isFutureCredit(t) ? 'Crédito futuro' : 'Crédito')
+        : (t.isPending ? 'Pendente' : 'Realizado');
       return [
         D.formatDateBr(t.year, t.month, t.day),
         t.type === 'INCOME' ? 'Receita' : 'Despesa',
-        t.isPending ? 'Pendente' : 'Realizado',
+        statusLabel,
+        t.isCredit ? 'Sim' : 'Não',
+        D.formatInstallmentTag(t) || '',
         cat.name,
         t.note || '',
         val
@@ -130,7 +135,9 @@ window.CareWebPC = (() => {
       id: t.id,
       data: D.formatDateBr(t.year, t.month, t.day),
       tipo: t.type,
-      status: t.isPending ? 'PENDENTE' : 'REALIZADO',
+      status: t.isCredit ? (D.isFutureCredit(t) ? 'CREDITO_FUTURO' : 'CREDITO') : (t.isPending ? 'PENDENTE' : 'REALIZADO'),
+      is_credit: Boolean(t.isCredit),
+      parcela: D.formatInstallmentTag(t) || null,
       categoria: catById(t.categoryId).name,
       nota: t.note || '',
       valor_centavos: t.amountCents,
@@ -142,27 +149,25 @@ window.CareWebPC = (() => {
 
   function computeAlerts(ctx) {
     const { D, store, ui, catById } = ctx;
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const sum = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
     const alerts = [];
     const pendingCount = sum.monthTxs.filter((t) => t.isPending).length;
-    if (pendingCount > 0) {
+    if (pendingCount > 0 || sum.creditDebt > 0) {
       alerts.push({
         kind: 'pending',
         title: `${pendingCount} lançamento(s) pendente(s) em ${D.MONTHS[ui.selectedMonth.month - 1]}`,
         detail: `A receber: ${D.formatBrl(sum.pendingReceivable)} · A pagar: ${D.formatBrl(sum.pendingPayable)}`
       });
     }
-    const spentByCat = new Map();
-    sum.monthTxs.filter((t) => t.type === 'EXPENSE' && !t.isPending).forEach((t) => {
-      spentByCat.set(t.categoryId, (spentByCat.get(t.categoryId) || 0) + t.amountCents);
-    });
     store.limits.forEach((l) => {
-      const spent = spentByCat.get(l.categoryId) || 0;
+      const cat = catById(l.categoryId);
+      const isCreditCat = D.isCreditPaymentCategory(cat);
+      const spent = isCreditCat ? sum.creditDebt : (sum.consumptionByCat.get(l.categoryId)?.totalCents || 0);
       const pct = l.limitCents > 0 ? Math.round((spent / l.limitCents) * 100) : 0;
       if (pct >= 80) {
         alerts.push({
           kind: pct >= 100 ? 'danger' : 'warn',
-          title: `Limite de ${catById(l.categoryId).name} em ${pct}%`,
+          title: `Limite de ${cat.name} em ${pct}%`,
           detail: `${D.formatBrl(spent)} de ${D.formatBrl(l.limitCents)}`
         });
       }
@@ -187,7 +192,7 @@ window.CareWebPC = (() => {
     const series = [];
     for (let offset = -5; offset <= 0; offset++) {
       const ym = D.shiftMonth(ui.selectedMonth, offset);
-      const s = D.computeMonthSummary(store.transactions, ym);
+      const s = D.computeFinancialSnapshot(store.transactions, store.categories, ym);
       series.push({ ym, income: s.realizedIncome, expense: s.realizedExpense });
     }
     const maxCentsRaw = Math.max(0, ...series.map((p) => Math.max(p.income, p.expense)));
@@ -235,16 +240,17 @@ window.CareWebPC = (() => {
 
   function renderCategoryDonutBlock(ctx, { compact = false } = {}) {
     const { D, store, ui, esc, catById } = ctx;
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
-    const byCat = new Map();
-    sum.monthTxs.filter((t) => t.type === 'EXPENSE' && !t.isPending).forEach((t) => {
-      byCat.set(t.categoryId, (byCat.get(t.categoryId) || 0) + t.amountCents);
-    });
-    const slices = Array.from(byCat.entries())
-      .map(([catId, amountCents]) => ({ cat: catById(catId), amountCents }))
+    const sum = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
+    const slices = Array.from(sum.consumptionByCat.entries())
+      .map(([catId, c]) => ({
+        cat: catById(catId),
+        amountCents: c.totalCents,
+        paidCents: c.paidCents,
+        creditCents: c.creditCents
+      }))
       .sort((a, b) => b.amountCents - a.amountCents);
 
-    const total = sum.realizedExpense;
+    const total = sum.totalConsumption;
     const size = compact ? 108 : 158;
     const r = compact ? 38 : 54;
     const sw = compact ? 16 : 22;
@@ -252,7 +258,7 @@ window.CareWebPC = (() => {
     let offset = 0;
 
     if (!slices.length) {
-      return `<div class="text-sec" style="font-size:13px;padding:18px 0;text-align:center">Nenhuma despesa realizada neste mês.</div>`;
+      return `<div class="text-sec" style="font-size:13px;padding:18px 0;text-align:center">Nenhuma despesa registrada neste mês.</div>`;
     }
 
     const shownSlices = compact ? slices.slice(0, 5) : slices.slice(0, 7);
@@ -267,7 +273,7 @@ window.CareWebPC = (() => {
             offset += dash;
             return el;
           }).join('')}
-          <text x="${size / 2}" y="${size / 2 - 4}" text-anchor="middle" font-size="${compact ? 8 : 9.5}" font-weight="700" fill="#64748B">TOTAL</text>
+          <text x="${size / 2}" y="${size / 2 - 4}" text-anchor="middle" font-size="${compact ? 8 : 9.5}" font-weight="700" fill="#64748B">CONSUMO</text>
           <text x="${size / 2}" y="${size / 2 + (compact ? 10 : 14)}" text-anchor="middle" font-size="${compact ? 11 : 14}" font-weight="800" fill="#162033">${esc(D.formatBrl(total, { dropZeroCents: true }))}</text>
         </svg>
         <div style="flex:1;min-width:${compact ? 110 : 170}px;display:flex;flex-direction:column;gap:${compact ? 5 : 8}px">
@@ -276,7 +282,7 @@ window.CareWebPC = (() => {
             return `
               <div style="display:flex;align-items:center;gap:8px;font-size:${compact ? 11.5 : 13}px">
                 <span style="width:9px;height:9px;border-radius:50%;background:${esc(s.cat.color)};flex-shrink:0"></span>
-                <span style="font-weight:700;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.cat.name)}</span>
+                <span style="font-weight:700;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.cat.name)}${!compact && s.creditCents > 0 ? ` <span style="font-size:10.5px;color:#1D4ED8;font-weight:600">(💳 ${esc(D.formatBrl(s.creditCents, { dropZeroCents: true }))})</span>` : ''}</span>
                 <span style="color:#64748B;min-width:28px;text-align:right">${pct}%</span>
                 ${compact ? '' : `<span style="font-weight:700;min-width:78px;text-align:right">${esc(D.formatBrl(s.amountCents))}</span>`}
               </div>
@@ -366,15 +372,17 @@ window.CareWebPC = (() => {
   // ===== PAGE 1: Início (Dashboard) =====
   function renderDashboard(ctx) {
     const { D, store, ui, esc, catById } = ctx;
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const sum = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
     const recent = [...sum.monthTxs]
       .sort((a, b) => (b.year - a.year) || (b.month - a.month) || (b.day - a.day) || (b.id - a.id))
       .slice(0, 6);
-
-    const spentByCat = new Map();
-    sum.monthTxs.filter((t) => t.type === 'EXPENSE' && !t.isPending).forEach((t) => {
-      spentByCat.set(t.categoryId, (spentByCat.get(t.categoryId) || 0) + t.amountCents);
-    });
+    const creditLim = sum.creditCatId
+      ? store.limits.find((l) => l.categoryId === sum.creditCatId)
+      : null;
+    const creditLimPct = creditLim && creditLim.limitCents > 0
+      ? Math.round((sum.creditDebt / creditLim.limitCents) * 100)
+      : 0;
+    const creditBarColor = creditLimPct > 100 ? '#FCA5A5' : creditLimPct >= 80 ? '#FDE047' : '#86EFAC';
     const monthTitle = `${D.MONTHS[ui.selectedMonth.month - 1]} ${ui.selectedMonth.year}`;
 
     return `
@@ -406,6 +414,7 @@ window.CareWebPC = (() => {
             <div style="flex:1">
               <div class="wp-kpi-lbl">A pagar</div>
               <div class="wp-kpi-val">${esc(D.formatBrl(sum.pendingPayable))}</div>
+              ${sum.creditDebt > 0 ? `<div style="font-size:10.5px;color:rgba(255,255,255,0.78);margin-top:2px">incl. ${esc(D.formatBrl(sum.creditDebt, { dropZeroCents: true }))} crédito</div>` : ''}
             </div>
           </div>
           <div class="wp-kpi-balance">
@@ -419,6 +428,56 @@ window.CareWebPC = (() => {
       </header>
 
       <div class="wp-canvas">
+        <!-- Dedicated Credit Control Summary Card -->
+        <section class="wp-credit-card">
+          <div class="wp-credit-card-top">
+            <div>
+              <div style="font-size:12.5px;font-weight:700;color:rgba(255,255,255,0.88)">💳 Despesas no Crédito · ${esc(monthTitle)}</div>
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-top:2px">
+                <span class="display-font" style="font-size:28px;font-weight:800;letter-spacing:-0.4px">${esc(D.formatBrl(sum.creditDebt))}</span>
+                <span style="font-size:12px;color:rgba(255,255,255,0.78)">Dívida acumulada até o mês · já incluso em A pagar</span>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <button type="button" style="height:38px;padding:0 14px;border-radius:10px;border:1px solid rgba(255,255,255,0.3);color:#fff;font-weight:700;font-size:12.5px;background:rgba(255,255,255,0.12)" data-wp-report="credit_statement">Ver extrato</button>
+              <button type="button" class="wp-credit-pay-btn" id="wp-dash-pay-credit">+ Registrar pagamento</button>
+            </div>
+          </div>
+          ${creditLim ? `
+            <div>
+              <div style="display:flex;justify-content:space-between;font-size:12px;color:rgba(255,255,255,0.88);margin-bottom:5px">
+                <span>Teto da dívida no crédito: ${esc(D.formatBrl(creditLim.limitCents))}</span>
+                <b>${creditLimPct}%</b>
+              </div>
+              <div class="progress-track" style="background:rgba(255,255,255,0.2)">
+                <div class="progress-fill" style="width:${Math.min(100, creditLimPct)}%;background:${creditBarColor}"></div>
+              </div>
+            </div>
+          ` : ''}
+          <div class="wp-credit-metrics">
+            <div class="wp-credit-metric">
+              <div class="wp-credit-metric-lbl">Saldo anterior</div>
+              <div class="wp-credit-metric-val">${esc(D.formatBrl(sum.creditPreviousBalance, { dropZeroCents: true }))}</div>
+            </div>
+            <div class="wp-credit-metric">
+              <div class="wp-credit-metric-lbl">Crédito do mês</div>
+              <div class="wp-credit-metric-val">${esc(D.formatBrl(sum.creditMonthNew, { dropZeroCents: true }))}</div>
+            </div>
+            <div class="wp-credit-metric">
+              <div class="wp-credit-metric-lbl">Pagamentos do mês</div>
+              <div class="wp-credit-metric-val" style="color:#86EFAC">${esc(D.formatBrl(sum.creditMonthPaid, { dropZeroCents: true }))}</div>
+            </div>
+            <div class="wp-credit-metric">
+              <div class="wp-credit-metric-lbl">Parcelas futuras</div>
+              <div class="wp-credit-metric-val">${esc(D.formatBrl(sum.creditFutureInstallments, { dropZeroCents: true }))}</div>
+            </div>
+            <div class="wp-credit-metric total">
+              <div class="wp-credit-metric-lbl">Total de compromissos</div>
+              <div class="wp-credit-metric-val" style="color:#FDE047">${esc(D.formatBrl(sum.creditTotalCommitments, { dropZeroCents: true }))}</div>
+            </div>
+          </div>
+        </section>
+
         <div class="wp-dash-grid">
           <!-- Card 1: Transações recentes -->
           <section class="wp-card">
@@ -430,22 +489,35 @@ window.CareWebPC = (() => {
               ${recent.length ? recent.map((tx) => {
                 const cat = catById(tx.categoryId);
                 const isInc = tx.type === 'INCOME';
+                const isCred = Boolean(tx.isCredit);
+                const isFuture = isCred && D.isFutureCredit(tx);
+                const instTag = D.formatInstallmentTag(tx);
                 const signed = isInc ? tx.amountCents : -tx.amountCents;
                 const dateStr = D.formatRelativeDate(tx.year, tx.month, tx.day);
-                const sub = tx.note ? `${tx.note} · ${dateStr}` : dateStr;
+                const subParts = [];
+                if (tx.note) subParts.push(tx.note);
+                if (instTag && !String(tx.note || '').includes(instTag)) subParts.push(instTag);
+                subParts.push(dateStr);
+                const badgeHtml = isFuture
+                  ? '<span class="credit-future-chip">💳 Crédito futuro</span>'
+                  : isCred
+                    ? '<span class="credit-chip">💳 Crédito</span>'
+                    : tx.isPending
+                      ? '<span class="pending-chip">Pendente</span>'
+                      : '';
                 return `
                   <button type="button" class="wp-tx-mini-row" data-wp-edit-tx="${tx.id}">
                     <span class="cat-badge" style="width:38px;height:38px;background:${esc(cat.color)}22;color:${esc(cat.color)}">
                       ${D.renderIconSvg(cat.iconKey, 18, cat.color)}
                     </span>
                     <span style="flex:1;min-width:0">
-                      <span style="display:flex;align-items:center;gap:6px">
+                      <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                         <span style="font-weight:700;font-size:13.5px;color:#162033">${esc(cat.name)}</span>
-                        ${tx.isPending ? '<span class="pending-chip">Pendente</span>' : ''}
+                        ${badgeHtml}
                       </span>
-                      <div style="font-size:12px;color:#64748B;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(sub)}</div>
+                      <div style="font-size:12px;color:#64748B;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(subParts.join(' · '))}</div>
                     </span>
-                    <span style="font-weight:800;font-size:13.5px;color:${isInc ? '#16A34A' : '#DC2626'}">${esc(D.formatBrl(signed, { showSign: isInc, dropZeroCents: true }))}</span>
+                    <span style="font-weight:800;font-size:13.5px;color:${isInc ? '#16A34A' : (isCred ? '#1D4ED8' : '#DC2626')}">${esc(D.formatBrl(signed, { showSign: isInc, dropZeroCents: true }))}</span>
                     <span style="color:#94A3B8">${I.right}</span>
                   </button>
                 `;
@@ -470,10 +542,15 @@ window.CareWebPC = (() => {
             </div>
             ${store.limits.length ? `<div style="display:flex;flex-direction:column;gap:12px">${store.limits.slice(0, 5).map((lim) => {
               const cat = catById(lim.categoryId);
-              const spent = spentByCat.get(lim.categoryId) || 0;
+              const isCreditCat = D.isCreditPaymentCategory(cat);
+              const c = sum.consumptionByCat.get(lim.categoryId) || { paidCents: 0, creditCents: 0, totalCents: 0 };
+              const spent = isCreditCat ? sum.creditDebt : c.totalCents;
               const pct = lim.limitCents > 0 ? Math.round((spent / lim.limitCents) * 100) : 0;
               const warn = pct >= 80;
-              const barColor = pct >= 100 ? '#DC2626' : warn ? '#EA580C' : '#16A34A';
+              const barColor = pct >= 100 ? '#DC2626' : warn ? '#EA580C' : (isCreditCat ? '#2455D6' : '#16A34A');
+              const paidPct = !isCreditCat && lim.limitCents > 0 ? Math.min(100, (c.paidCents / lim.limitCents) * 100) : 0;
+              const credPct = !isCreditCat && lim.limitCents > 0 ? Math.min(100 - paidPct, (c.creditCents / lim.limitCents) * 100) : 0;
+              const showDual = !isCreditCat && c.creditCents > 0 && !warn;
               return `
                 <div style="display:flex;flex-direction:column;gap:6px">
                   <div style="display:flex;align-items:center;gap:10px">
@@ -482,11 +559,19 @@ window.CareWebPC = (() => {
                     </span>
                     <div style="flex:1;min-width:0">
                       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                        <span style="font-weight:700;font-size:13.5px">${esc(cat.name)}</span>
+                        <span style="font-weight:700;font-size:13.5px">${esc(cat.name)}${isCreditCat ? ' <span class="credit-chip" style="font-size:10px">Dívida</span>' : ''}</span>
                         <span style="font-weight:800;font-size:13px;color:${barColor}">${pct}%</span>
                       </div>
-                      <div style="font-size:12px;color:#64748B">${esc(D.formatBrl(spent))} de ${esc(D.formatBrl(lim.limitCents))}</div>
-                      <div class="progress-track" style="margin-top:5px"><div class="progress-fill" style="width:${Math.min(100, pct)}%;background:${barColor}"></div></div>
+                      <div style="font-size:12px;color:#64748B">
+                        ${esc(D.formatBrl(spent))} de ${esc(D.formatBrl(lim.limitCents))}
+                        ${!isCreditCat && c.creditCents > 0 ? ` · <span style="color:#1D4ED8">Crédito: ${esc(D.formatBrl(c.creditCents, { dropZeroCents: true }))}</span>` : ''}
+                      </div>
+                      ${showDual ? `
+                        <div class="progress-track dual" style="margin-top:5px">
+                          <div class="progress-fill" style="width:${paidPct}%;background:#16A34A;border-radius:999px 0 0 999px"></div>
+                          <div class="progress-fill-credit" style="width:${credPct}%;border-radius:0 999px 999px 0"></div>
+                        </div>
+                      ` : `<div class="progress-track" style="margin-top:5px"><div class="progress-fill" style="width:${Math.min(100, pct)}%;background:${barColor}"></div></div>`}
                     </div>
                     <button type="button" class="wp-icon-action" data-wp-edit-limit="${lim.categoryId}" aria-label="Editar limite">${I.edit}</button>
                     <button type="button" class="wp-icon-action danger" data-wp-del-limit="${lim.categoryId}" aria-label="Excluir limite">${I.trash}</button>
@@ -501,7 +586,10 @@ window.CareWebPC = (() => {
           <section class="wp-card" style="display:flex;flex-direction:column;justify-content:space-between">
             <div>
               <div class="wp-card-head">
-                <h2 class="wp-card-title">Despesas por categoria</h2>
+                <div>
+                  <h2 class="wp-card-title">Consumo por categoria</h2>
+                  <div style="font-size:11.5px;color:#64748B;margin-top:2px">Despesas pagas + compras no crédito na categoria original</div>
+                </div>
               </div>
               ${renderCategoryDonutBlock(ctx)}
             </div>
@@ -525,7 +613,9 @@ window.CareWebPC = (() => {
       if (wpState.txDate && dateKey(t) !== wpState.txDate) return false;
       if (wpState.txType !== 'ALL' && t.type !== wpState.txType) return false;
       if (wpState.txStatus === 'PENDING' && !t.isPending) return false;
-      if (wpState.txStatus === 'DONE' && t.isPending) return false;
+      if (wpState.txStatus === 'DONE' && (t.isPending || t.isCredit)) return false;
+      if (wpState.txStatus === 'CREDIT' && !t.isCredit) return false;
+      if (wpState.txStatus === 'CREDIT_FUTURE' && (!t.isCredit || !D.isFutureCredit(t))) return false;
       if (wpState.txCategoryId !== 'ALL' && t.categoryId !== Number(wpState.txCategoryId)) return false;
       if (qNote) {
         const noteNorm = normalizeSearchText(t.note);
@@ -593,6 +683,8 @@ window.CareWebPC = (() => {
                     <option value="ALL" ${wpState.txStatus === 'ALL' ? 'selected' : ''}>Todos</option>
                     <option value="PENDING" ${wpState.txStatus === 'PENDING' ? 'selected' : ''}>Pendente</option>
                     <option value="DONE" ${wpState.txStatus === 'DONE' ? 'selected' : ''}>Realizado</option>
+                    <option value="CREDIT" ${wpState.txStatus === 'CREDIT' ? 'selected' : ''}>💳 Crédito</option>
+                    <option value="CREDIT_FUTURE" ${wpState.txStatus === 'CREDIT_FUTURE' ? 'selected' : ''}>💳 Crédito futuro</option>
                   </select>
                 </div>
                 <div class="wp-filter-field">
@@ -632,18 +724,25 @@ window.CareWebPC = (() => {
                 ${pageRows.length ? pageRows.map((tx) => {
                   const cat = catById(tx.categoryId);
                   const isInc = tx.type === 'INCOME';
+                  const isCred = Boolean(tx.isCredit);
+                  const isFuture = isCred && D.isFutureCredit(tx);
+                  const instTag = D.formatInstallmentTag(tx);
                   const signed = isInc ? tx.amountCents : -tx.amountCents;
+                  const rowCls = isCred ? 'wp-row-credit' : (isInc ? 'wp-row-income' : 'wp-row-expense');
+                  const statusBadge = isFuture
+                    ? '<span class="wp-badge wp-badge-credit-future">💳 Crédito futuro</span>'
+                    : isCred
+                      ? '<span class="wp-badge wp-badge-credit">💳 Crédito</span>'
+                      : tx.isPending
+                        ? '<span class="wp-badge wp-badge-pending">⏱ Pendente</span>'
+                        : '<span class="wp-badge wp-badge-done">✓ Realizado</span>';
                   return `
-                    <tr class="${isInc ? 'wp-row-income' : 'wp-row-expense'}">
+                    <tr class="${rowCls}">
                       <td style="font-weight:600;white-space:nowrap">${esc(D.formatDateBr(tx.year, tx.month, tx.day))}</td>
                       <td>
-                        <span style="font-weight:700;color:${isInc ? '#16A34A' : '#DC2626'}">${isInc ? '↑ Receita' : '↓ Despesa'}</span>
+                        <span style="font-weight:700;color:${isInc ? '#16A34A' : (isCred ? '#1D4ED8' : '#DC2626')}">${isInc ? '↑ Receita' : '↓ Despesa'}</span>
                       </td>
-                      <td>
-                        ${tx.isPending
-                          ? '<span class="wp-badge wp-badge-pending">⏱ Pendente</span>'
-                          : '<span class="wp-badge wp-badge-done">✓ Realizado</span>'}
-                      </td>
+                      <td>${statusBadge}</td>
                       <td>
                         <span style="display:inline-flex;align-items:center;gap:8px;font-weight:600">
                           <span class="cat-badge" style="width:28px;height:28px;border-radius:8px;background:${esc(cat.color)}22;color:${esc(cat.color)}">
@@ -652,8 +751,11 @@ window.CareWebPC = (() => {
                           <span>${esc(cat.name)}</span>
                         </span>
                       </td>
-                      <td style="color:#475569">${esc(tx.note || '—')}</td>
-                      <td style="text-align:right;font-weight:800;white-space:nowrap;color:${isInc ? '#16A34A' : '#DC2626'}">
+                      <td style="color:#475569">
+                        <span>${esc(tx.note || '—')}</span>
+                        ${instTag && !String(tx.note || '').includes(instTag) ? `<span class="wp-badge wp-badge-system" style="margin-left:6px">${esc(instTag)}</span>` : ''}
+                      </td>
+                      <td style="text-align:right;font-weight:800;white-space:nowrap;color:${isInc ? '#16A34A' : (isCred ? '#1D4ED8' : '#DC2626')}">
                         ${esc(D.formatBrl(signed, { showSign: isInc }))}
                       </td>
                       <td style="text-align:center;white-space:nowrap">
@@ -697,8 +799,8 @@ window.CareWebPC = (() => {
   }
 
   // ===== PAGE 3: Modal Adicionar / Editar Transação =====
-  function openTxModal(ctx, { txId = null, defaultDateIso = null } = {}) {
-    const { D, SB, store, ui, esc, openModal, closeModal, getActiveUserId, showToast, render } = ctx;
+  function openTxModal(ctx, { txId = null, defaultDateIso = null, presetCreditPayment = false } = {}) {
+    const { D, SB, store, ui, esc, closeModal, getActiveUserId, showToast, render, catById } = ctx;
     const existing = txId ? store.transactions.find((t) => t.id === txId) : null;
     const today = new Date();
     const fallbackIso = defaultDateIso ||
@@ -708,7 +810,10 @@ window.CareWebPC = (() => {
           : 1
       ).padStart(2, '0')}`;
 
-    const firstExp = store.categories.find((c) => c.isActive !== false && (c.type === 'EXPENSE' || c.type === 'BOTH'));
+    const creditCat = D.getCreditPaymentCategory(store.categories);
+    const firstExp = store.categories.find((c) => c.isActive !== false && !D.isCreditPaymentCategory(c) && (c.type === 'EXPENSE' || c.type === 'BOTH'))
+      || store.categories.find((c) => c.isActive !== false && (c.type === 'EXPENSE' || c.type === 'BOTH'));
+    const useCreditPay = Boolean(!existing && presetCreditPayment && creditCat);
     const draft = existing
       ? {
           id: existing.id,
@@ -717,8 +822,9 @@ window.CareWebPC = (() => {
           amountText: (existing.amountCents / 100).toFixed(2).replace('.', ','),
           categoryId: existing.categoryId,
           note: existing.note || '',
+          isCredit: Boolean(existing.isCredit),
           repeatMode: existing.isRecurring ? 'MONTHLY' : 'NONE',
-          repeatMonths: 1,
+          repeatMonths: Math.max(1, Number(existing.totalInstallments || 1)),
           confirmed: !existing.isPending,
           error: '',
           saving: false
@@ -728,8 +834,9 @@ window.CareWebPC = (() => {
           type: 'EXPENSE',
           dateIso: fallbackIso,
           amountText: '',
-          categoryId: firstExp ? firstExp.id : store.categories[0]?.id || 0,
-          note: '',
+          categoryId: useCreditPay ? creditCat.id : (firstExp ? firstExp.id : store.categories[0]?.id || 0),
+          note: useCreditPay ? 'Pagamento fatura crédito' : '',
+          isCredit: false,
           repeatMode: 'NONE',
           repeatMonths: 1,
           confirmed: true,
@@ -742,8 +849,28 @@ window.CareWebPC = (() => {
         (c) => (c.isActive !== false || c.id === draft.categoryId) && (c.type === 'BOTH' || c.type === draft.type)
       );
       if (eligible.length && !eligible.some((c) => c.id === draft.categoryId)) {
-        draft.categoryId = eligible[0].id;
+        const nonSys = eligible.find((c) => !D.isCreditPaymentCategory(c));
+        draft.categoryId = (nonSys || eligible[0]).id;
       }
+
+      const selectedCat = catById(draft.categoryId);
+      const isCreditPayCat = D.isCreditPaymentCategory(selectedCat);
+      if (draft.type === 'INCOME') draft.isCredit = false;
+      if (isCreditPayCat) {
+        draft.isCredit = false;
+        draft.confirmed = true;
+        draft.repeatMode = 'NONE';
+        draft.repeatMonths = 1;
+      } else if (draft.isCredit) {
+        draft.confirmed = true;
+      }
+
+      const [dy, dm] = (draft.dateIso || fallbackIso).split('-').map(Number);
+      const dateYm = { year: dy || ui.selectedMonth.year, month: dm || ui.selectedMonth.month };
+      const txsForDebt = draft.id ? store.transactions.filter((t) => t.id !== draft.id) : store.transactions;
+      const availableDebt = D.computeFinancialSnapshot(txsForDebt, store.categories, dateYm).creditDebt;
+      const previewCents = D.parseBrlToCents(draft.amountText) || 0;
+      const repeatCount = Math.max(1, Math.min(24, Number(draft.repeatMonths) || 1));
 
       const root = document.getElementById('modal-root');
       root.innerHTML = `
@@ -753,7 +880,7 @@ window.CareWebPC = (() => {
               <div style="display:flex;align-items:center;gap:12px">
                 <span class="wp-topbar-icon" style="width:36px;height:36px">${draft.id ? I.edit : I.plus}</span>
                 <div>
-                  <h3 style="margin:0;font-size:18px;color:#fff">${draft.id ? 'Editar Transação' : 'Adicionar Transação'}</h3>
+                  <h3 style="margin:0;font-size:18px;color:#fff">${draft.id ? 'Editar Transação' : (isCreditPayCat ? 'Registrar Pagamento de Crédito' : 'Adicionar Transação')}</h3>
                   <div style="font-size:12px;color:rgba(255,255,255,0.82)">Preencha as informações financeiras</div>
                 </div>
               </div>
@@ -765,13 +892,26 @@ window.CareWebPC = (() => {
                 <button type="button" class="wp-type-btn ${draft.type === 'INCOME' ? 'income-active' : ''}" data-wpm-type="INCOME">↑ Receita</button>
               </div>
 
+              ${isCreditPayCat ? `
+                <div class="${availableDebt > 0 ? 'info-banner-blue' : 'amber-banner'}" style="flex-direction:column;align-items:stretch">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                    <b>💳 Pagamento de Despesas no Crédito</b>
+                    ${availableDebt > 0 ? `<button type="button" id="wpm-fill-debt" style="background:#1D4ED8;color:#fff;padding:4px 10px;border-radius:8px;font-size:11.5px;font-weight:700">Usar total (${esc(D.formatBrl(availableDebt))})</button>` : ''}
+                  </div>
+                  <div style="font-size:12px">
+                    Dívida acumulada disponível até <b>${esc(D.MONTHS[dateYm.month - 1])}/${dateYm.year}</b>: <b>${esc(D.formatBrl(availableDebt))}</b>.
+                    ${availableDebt <= 0 ? ' Não há saldo devedor no crédito para abater neste mês.' : ' Será registrado como confirmado automaticamente (sem opção pendente).'}
+                  </div>
+                </div>
+              ` : ''}
+
               <div class="grid-2">
                 <div class="field-group">
                   <label class="field-label" for="wpm-date">Data <span style="color:#DC2626">*</span></label>
                   <input id="wpm-date" class="input-control" style="height:44px;background:#fff" type="date" value="${esc(draft.dateIso)}" required />
                 </div>
                 <div class="field-group">
-                  <label class="field-label" for="wpm-amount">Valor <span style="color:#DC2626">*</span></label>
+                  <label class="field-label" for="wpm-amount">${!draft.id && draft.repeatMode === 'MONTHLY' && draft.isCredit ? 'Valor da parcela' : 'Valor'} <span style="color:#DC2626">*</span></label>
                   <div class="input-wrap">
                     <span class="amount-prefix" style="font-size:14px">R$</span>
                     <input id="wpm-amount" class="input-control" style="height:44px;background:#fff;padding-left:44px;font-weight:700" inputmode="decimal" value="${esc(draft.amountText)}" placeholder="0,00" required />
@@ -782,32 +922,54 @@ window.CareWebPC = (() => {
               <div class="field-group">
                 <label class="field-label" for="wpm-cat">Categoria <span style="color:#DC2626">*</span></label>
                 <select id="wpm-cat" class="input-control" style="height:44px;background:#fff">
-                  ${eligible.map((c) => `<option value="${c.id}" ${c.id === draft.categoryId ? 'selected' : ''}>${esc(c.name)}${c.isActive === false ? ' (inativa)' : ''}</option>`).join('')}
+                  ${eligible.map((c) => `<option value="${c.id}" ${c.id === draft.categoryId ? 'selected' : ''}>${esc(c.name)}${D.isCreditPaymentCategory(c) ? ' (Pagamento de crédito)' : ''}${c.isActive === false ? ' (inativa)' : ''}</option>`).join('')}
                 </select>
               </div>
 
+              ${draft.type === 'EXPENSE' && !isCreditPayCat ? `
+                <label style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;border-radius:12px;background:${draft.isCredit ? '#EFF4FF' : '#F8FAFD'};border:1px solid ${draft.isCredit ? '#2455D6' : '#E2E9F4'};cursor:pointer">
+                  <div>
+                    <div style="font-size:13.5px;font-weight:700;color:${draft.isCredit ? '#1D4ED8' : '#1F2D49'}">💳 Despesa no crédito</div>
+                    <div style="font-size:11.5px;color:#64748B">Não sai do caixa agora; soma em Despesas no Crédito e em A pagar.</div>
+                  </div>
+                  <input id="wpm-credit" type="checkbox" ${draft.isCredit ? 'checked' : ''} style="width:18px;height:18px;accent-color:#1D4ED8" />
+                </label>
+              ` : ''}
+
               <div class="field-group">
                 <label class="field-label" for="wpm-note">Nota / Descrição</label>
-                <textarea id="wpm-note" class="input-control" style="height:74px;padding:10px 14px;background:#fff;resize:vertical" placeholder="Adicionar uma nota...">${esc(draft.note)}</textarea>
+                <textarea id="wpm-note" class="input-control" style="height:70px;padding:10px 14px;background:#fff;resize:vertical" placeholder="${isCreditPayCat ? 'Ex.: Pagamento fatura cartão' : 'Adicionar uma nota...'}">${esc(draft.note)}</textarea>
               </div>
 
               <div class="grid-2">
                 <div class="field-group">
-                  <label class="field-label" for="wpm-repeat">Repetir</label>
-                  <select id="wpm-repeat" class="input-control" style="height:44px;background:#fff" ${draft.id ? 'disabled' : ''}>
+                  <label class="field-label" for="wpm-repeat">${draft.isCredit ? 'Parcelamento / Repetir' : 'Repetir'}</label>
+                  <select id="wpm-repeat" class="input-control" style="height:44px;background:#fff" ${draft.id || isCreditPayCat ? 'disabled' : ''}>
                     <option value="NONE" ${draft.repeatMode === 'NONE' ? 'selected' : ''}>Não repetir</option>
-                    <option value="MONTHLY" ${draft.repeatMode === 'MONTHLY' ? 'selected' : ''}>Mensal</option>
+                    <option value="MONTHLY" ${draft.repeatMode === 'MONTHLY' ? 'selected' : ''}>${draft.isCredit ? 'Parcelado mensal' : 'Mensal'}</option>
                   </select>
                 </div>
                 <div class="field-group">
-                  <label class="field-label" for="wpm-months">Quantidade de meses</label>
-                  <input id="wpm-months" class="input-control" style="height:44px;background:#fff" type="number" min="1" max="24" value="${draft.repeatMonths}" ${draft.id || draft.repeatMode === 'NONE' ? 'disabled' : ''} />
+                  <label class="field-label" for="wpm-months">${draft.isCredit ? 'Quantidade de parcelas' : 'Quantidade de meses'}</label>
+                  <input id="wpm-months" class="input-control" style="height:44px;background:#fff" type="number" min="1" max="24" value="${draft.repeatMonths}" ${draft.id || isCreditPayCat || draft.repeatMode === 'NONE' ? 'disabled' : ''} />
                 </div>
               </div>
 
-              <label style="display:flex;align-items:center;gap:10px;padding:11px 14px;border-radius:12px;background:#F4F7FC;border:1px solid #E2E9F4;cursor:pointer">
-                <input id="wpm-confirmed" type="checkbox" ${draft.confirmed ? 'checked' : ''} style="width:18px;height:18px;accent-color:#1B41C4" />
-                <span style="font-size:13.5px;font-weight:600;color:#1F2D49">Pagamento confirmado (realizado)</span>
+              ${!draft.id && draft.repeatMode === 'MONTHLY' && repeatCount > 1 && previewCents > 0 ? `
+                <div style="font-size:12px;font-weight:700;color:${draft.isCredit ? '#1D4ED8' : '#475569'};background:#F4F7FC;padding:8px 12px;border-radius:10px">
+                  ${repeatCount}x de ${esc(D.formatBrl(previewCents))} · Total: ${esc(D.formatBrl(previewCents * repeatCount))}
+                </div>
+              ` : ''}
+
+              <label style="display:flex;align-items:center;gap:10px;padding:11px 14px;border-radius:12px;background:#F4F7FC;border:1px solid #E2E9F4;${isCreditPayCat || draft.isCredit ? 'opacity:0.72;cursor:not-allowed' : 'cursor:pointer'}">
+                <input id="wpm-confirmed" type="checkbox" ${draft.confirmed ? 'checked' : ''} ${isCreditPayCat || draft.isCredit ? 'disabled' : ''} style="width:18px;height:18px;accent-color:#1B41C4" />
+                <span style="font-size:13px;font-weight:600;color:#1F2D49">
+                  ${isCreditPayCat
+                    ? 'Pagamento confirmado automaticamente (sem opção pendente)'
+                    : draft.isCredit
+                      ? 'Realizado no crédito — bloqueado (sem saída de caixa)'
+                      : 'Pagamento confirmado (realizado)'}
+                </span>
               </label>
 
               ${draft.error ? `<div class="error-banner">${esc(draft.error)}</div>` : ''}
@@ -815,7 +977,7 @@ window.CareWebPC = (() => {
               <div class="grid-2" style="margin-top:4px">
                 <button type="button" class="btn-outline" id="wpm-cancel">✕ Cancelar</button>
                 <button type="submit" class="wp-btn-primary" style="height:46px;border-radius:12px" ${draft.saving ? 'disabled' : ''}>
-                  ${I.save}<span>${draft.saving ? 'Salvando...' : 'Salvar Registro'}</span>
+                  ${I.save}<span>${draft.saving ? 'Salvando...' : (isCreditPayCat ? 'Confirmar Pagamento' : 'Salvar Registro')}</span>
                 </button>
               </div>
             </form>
@@ -830,7 +992,10 @@ window.CareWebPC = (() => {
         draft.note = document.getElementById('wpm-note').value;
         draft.repeatMode = document.getElementById('wpm-repeat').value;
         draft.repeatMonths = Math.max(1, Math.min(24, Number(document.getElementById('wpm-months').value) || 1));
-        draft.confirmed = document.getElementById('wpm-confirmed').checked;
+        const credEl = document.getElementById('wpm-credit');
+        if (credEl) draft.isCredit = credEl.checked;
+        const confEl = document.getElementById('wpm-confirmed');
+        if (confEl && !confEl.disabled) draft.confirmed = confEl.checked;
       };
 
       root.querySelector('.modal-backdrop').addEventListener('click', (e) => {
@@ -839,13 +1004,53 @@ window.CareWebPC = (() => {
       document.getElementById('wpm-close').addEventListener('click', closeModal);
       document.getElementById('wpm-cancel').addEventListener('click', closeModal);
       document.querySelectorAll('[data-wpm-type]').forEach((b) => {
-        b.addEventListener('click', () => { sync(); draft.type = b.dataset.wpmType; draft.error = ''; paint(); });
+        b.addEventListener('click', () => {
+          sync();
+          draft.type = b.dataset.wpmType;
+          if (draft.type === 'INCOME') draft.isCredit = false;
+          draft.error = '';
+          paint();
+        });
       });
+      document.getElementById('wpm-cat').addEventListener('change', () => {
+        sync();
+        if (D.isCreditPaymentCategory(catById(draft.categoryId))) {
+          draft.isCredit = false;
+          draft.confirmed = true;
+          draft.repeatMode = 'NONE';
+          draft.repeatMonths = 1;
+        }
+        draft.error = '';
+        paint();
+      });
+      document.getElementById('wpm-date').addEventListener('change', () => {
+        sync();
+        if (D.isCreditPaymentCategory(catById(draft.categoryId))) paint();
+      });
+      const wpmCreditEl = document.getElementById('wpm-credit');
+      if (wpmCreditEl) {
+        wpmCreditEl.addEventListener('change', () => {
+          sync();
+          if (draft.isCredit) draft.confirmed = true;
+          draft.error = '';
+          paint();
+        });
+      }
       document.getElementById('wpm-repeat').addEventListener('change', () => {
         sync();
         if (draft.repeatMode === 'MONTHLY' && draft.repeatMonths < 2) draft.repeatMonths = 3;
         paint();
       });
+      document.getElementById('wpm-months').addEventListener('change', () => { sync(); paint(); });
+      const wpmFillDebt = document.getElementById('wpm-fill-debt');
+      if (wpmFillDebt) {
+        wpmFillDebt.addEventListener('click', () => {
+          sync();
+          draft.amountText = (availableDebt / 100).toFixed(2).replace('.', ',');
+          draft.error = '';
+          paint();
+        });
+      }
 
       document.getElementById('wpm-tx-form').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -854,12 +1059,33 @@ window.CareWebPC = (() => {
         const cents = D.parseBrlToCents(draft.amountText);
         if (!cents || cents <= 0) { draft.error = 'Informe um valor válido maior que R$ 0,00.'; paint(); return; }
         if (!draft.categoryId) { draft.error = 'Selecione uma categoria válida.'; paint(); return; }
+
+        const pickedCat = catById(draft.categoryId);
+        const isPayCat = D.isCreditPaymentCategory(pickedCat);
+        const [y, m, d] = draft.dateIso.split('-').map(Number);
+
+        if (draft.type === 'INCOME') draft.isCredit = false;
+        if (isPayCat) {
+          draft.isCredit = false;
+          draft.confirmed = true;
+          draft.repeatMode = 'NONE';
+          draft.repeatMonths = 1;
+          const txsCheck = draft.id ? store.transactions.filter((t) => t.id !== draft.id) : store.transactions;
+          const debtAtMonth = D.computeFinancialSnapshot(txsCheck, store.categories, { year: y, month: m }).creditDebt;
+          if (cents > debtAtMonth) {
+            draft.error = `O pagamento (${D.formatBrl(cents)}) excede a dívida acumulada no crédito até ${D.MONTHS[m - 1]}/${y} (${D.formatBrl(debtAtMonth)}).`;
+            paint();
+            return;
+          }
+        } else if (draft.isCredit) {
+          draft.confirmed = true;
+        }
+
         const userId = await getActiveUserId();
         if (!userId) { closeModal(); return; }
 
-        const [y, m, d] = draft.dateIso.split('-').map(Number);
-        const isPending = !draft.confirmed;
-        const isRecurring = draft.repeatMode === 'MONTHLY';
+        const isPending = draft.isCredit || isPayCat ? false : !draft.confirmed;
+        const isRecurring = !isPayCat && draft.repeatMode === 'MONTHLY';
         draft.saving = true;
         draft.error = '';
         paint();
@@ -873,6 +1099,7 @@ window.CareWebPC = (() => {
               note: draft.note.trim(),
               year: y, month: m, day: d,
               isPending,
+              isCredit: Boolean(draft.isCredit),
               isRecurring
             });
             if (error) { draft.saving = false; draft.error = error; paint(); return; }
@@ -881,6 +1108,7 @@ window.CareWebPC = (() => {
             showToast('Transação atualizada.');
           } else {
             const totalMonths = isRecurring ? Math.max(1, draft.repeatMonths) : 1;
+            const groupId = totalMonths > 1 ? D.generateUuid() : null;
             const items = [];
             for (let off = 0; off < totalMonths; off++) {
               const ym = D.shiftMonth({ year: y, month: m }, off);
@@ -893,14 +1121,24 @@ window.CareWebPC = (() => {
                 year: ym.year,
                 month: ym.month,
                 day: Math.min(d, maxDay),
-                isPending: off === 0 ? isPending : true,
-                isRecurring
+                isPending: draft.isCredit ? false : (off === 0 ? isPending : true),
+                isCredit: Boolean(draft.isCredit),
+                isRecurring: totalMonths > 1 || isRecurring,
+                recurrenceGroupId: groupId,
+                installmentNumber: totalMonths > 1 ? off + 1 : null,
+                totalInstallments: totalMonths > 1 ? totalMonths : null
               });
             }
             const { data: inserted, error } = await SB.createTransactions(userId, items);
             if (error) { draft.saving = false; draft.error = error; paint(); return; }
             store.transactions.unshift(...inserted);
-            showToast(totalMonths > 1 ? `${totalMonths} lançamentos recorrentes adicionados.` : (draft.type === 'EXPENSE' ? 'Despesa adicionada.' : 'Receita adicionada.'));
+            showToast(
+              isPayCat
+                ? 'Pagamento de crédito confirmado.'
+                : draft.isCredit
+                  ? (totalMonths > 1 ? `Compra parcelada em ${totalMonths}x no crédito adicionada.` : 'Despesa no crédito adicionada.')
+                  : (totalMonths > 1 ? `${totalMonths} lançamentos recorrentes adicionados.` : (draft.type === 'EXPENSE' ? 'Despesa adicionada.' : 'Receita adicionada.'))
+            );
           }
           ui.selectedMonth = { year: y, month: m };
           D.saveStore(store);
@@ -921,13 +1159,14 @@ window.CareWebPC = (() => {
   // ===== PAGE 4: Calendário de Transações =====
   function txCalKind(tx) {
     if (tx.type === 'INCOME') return tx.isPending ? 'rec' : 'inc';
+    if (tx.isCredit) return 'pay';
     return tx.isPending ? 'pay' : 'exp';
   }
 
   function renderCalendar(ctx) {
     const { D, store, ui, esc, catById } = ctx;
     const { year, month } = ui.selectedMonth;
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const sum = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
     const daysInMonth = new Date(year, month, 0).getDate();
     const firstDow = new Date(year, month - 1, 1).getDay();
     const today = new Date();
@@ -939,6 +1178,11 @@ window.CareWebPC = (() => {
       if (!byDay.has(t.day)) byDay.set(t.day, []);
       byDay.get(t.day).push(t);
     });
+
+    const chipLabel = (tx) => {
+      const base = tx.note || catById(tx.categoryId).name;
+      return tx.isCredit ? `💳 ${base}` : base;
+    };
 
     let bodyHtml = '';
     if (wpState.calView === 'month') {
@@ -953,7 +1197,7 @@ window.CareWebPC = (() => {
             <div class="wp-cal-day-num">${day}</div>
             ${items.slice(0, 4).map((tx) => {
               const kind = txCalKind(tx);
-              const label = tx.note || catById(tx.categoryId).name;
+              const label = chipLabel(tx);
               const signed = tx.type === 'INCOME' ? tx.amountCents : -tx.amountCents;
               return `
                 <button type="button" class="wp-cal-chip ${kind}" data-wp-edit-tx="${tx.id}" title="${esc(label)} · ${esc(D.formatBrl(signed, { showSign: tx.type === 'INCOME' }))}">
@@ -995,7 +1239,7 @@ window.CareWebPC = (() => {
                 ${items.map((tx) => {
                   const kind = txCalKind(tx);
                   const signed = tx.type === 'INCOME' ? tx.amountCents : -tx.amountCents;
-                  return `<button type="button" class="wp-cal-chip ${kind}" data-wp-edit-tx="${tx.id}"><span>${esc(tx.note || catById(tx.categoryId).name)}</span><span>${esc(D.formatBrl(signed, { showSign: tx.type === 'INCOME', dropZeroCents: true }))}</span></button>`;
+                  return `<button type="button" class="wp-cal-chip ${kind}" data-wp-edit-tx="${tx.id}"><span>${esc(chipLabel(tx))}</span><span>${esc(D.formatBrl(signed, { showSign: tx.type === 'INCOME', dropZeroCents: true }))}</span></button>`;
                 }).join('') || '<div style="font-size:11px;color:#94A3B8">Sem lançamentos</div>'}
               </div>
             `;
@@ -1019,11 +1263,14 @@ window.CareWebPC = (() => {
             const cat = catById(tx.categoryId);
             const isInc = tx.type === 'INCOME';
             const signed = isInc ? tx.amountCents : -tx.amountCents;
+            const badge = tx.isCredit
+              ? (D.isFutureCredit(tx) ? '<span class="credit-future-chip">💳 Crédito futuro</span>' : '<span class="credit-chip">💳 Crédito</span>')
+              : (tx.isPending ? '<span class="pending-chip">Pendente</span>' : '');
             return `
               <button type="button" class="wp-tx-mini-row" data-wp-edit-tx="${tx.id}">
                 <span class="cat-badge" style="width:36px;height:36px;background:${esc(cat.color)}22;color:${esc(cat.color)}">${D.renderIconSvg(cat.iconKey, 17, cat.color)}</span>
-                <span style="flex:1"><div style="font-weight:700">${esc(cat.name)} ${tx.isPending ? '<span class="pending-chip">Pendente</span>' : ''}</div><div class="text-sec" style="font-size:12px">${esc(tx.note || 'Sem nota')}</div></span>
-                <span style="font-weight:800;color:${isInc ? '#16A34A' : '#DC2626'}">${esc(D.formatBrl(signed, { showSign: isInc }))}</span>
+                <span style="flex:1"><div style="font-weight:700">${esc(cat.name)} ${badge}</div><div class="text-sec" style="font-size:12px">${esc(tx.note || 'Sem nota')}</div></span>
+                <span style="font-weight:800;color:${isInc ? '#16A34A' : (tx.isCredit ? '#1D4ED8' : '#DC2626')}">${esc(D.formatBrl(signed, { showSign: isInc }))}</span>
               </button>
             `;
           }).join('') : '<div class="text-sec" style="padding:20px;text-align:center">Nenhum lançamento neste dia.</div>'}
@@ -1037,12 +1284,15 @@ window.CareWebPC = (() => {
             const cat = catById(tx.categoryId);
             const isInc = tx.type === 'INCOME';
             const signed = isInc ? tx.amountCents : -tx.amountCents;
+            const badge = tx.isCredit
+              ? (D.isFutureCredit(tx) ? '<span class="credit-future-chip">💳 Crédito futuro</span>' : '<span class="credit-chip">💳 Crédito</span>')
+              : (tx.isPending ? '<span class="pending-chip">Pendente</span>' : '');
             return `
               <button type="button" class="wp-tx-mini-row" data-wp-edit-tx="${tx.id}">
                 <span style="min-width:86px;font-weight:700;font-size:12.5px;color:#475569">${esc(D.formatDateBr(tx.year, tx.month, tx.day))}</span>
                 <span class="cat-badge" style="width:32px;height:32px;background:${esc(cat.color)}22;color:${esc(cat.color)}">${D.renderIconSvg(cat.iconKey, 15, cat.color)}</span>
-                <span style="flex:1"><b>${esc(cat.name)}</b> ${tx.isPending ? '<span class="pending-chip">Pendente</span>' : ''} <span class="text-sec" style="font-size:12px">${tx.note ? '· ' + esc(tx.note) : ''}</span></span>
-                <span style="font-weight:800;color:${isInc ? '#16A34A' : '#DC2626'}">${esc(D.formatBrl(signed, { showSign: isInc }))}</span>
+                <span style="flex:1"><b>${esc(cat.name)}</b> ${badge} <span class="text-sec" style="font-size:12px">${tx.note ? '· ' + esc(tx.note) : ''}</span></span>
+                <span style="font-weight:800;color:${isInc ? '#16A34A' : (tx.isCredit ? '#1D4ED8' : '#DC2626')}">${esc(D.formatBrl(signed, { showSign: isInc }))}</span>
               </button>
             `;
           }).join('') : '<div class="text-sec" style="padding:20px;text-align:center">Nenhum lançamento neste mês.</div>'}
@@ -1143,6 +1393,7 @@ window.CareWebPC = (() => {
               <tbody>
                 ${pageRows.length ? pageRows.map((cat) => {
                   const inUse = store.transactions.filter((t) => t.categoryId === cat.id).length;
+                  const isSys = Boolean(cat.isSystem);
                   const typeBadge = cat.type === 'EXPENSE'
                     ? '<span class="wp-badge wp-badge-expense">↓ Despesa</span>'
                     : cat.type === 'INCOME'
@@ -1157,18 +1408,25 @@ window.CareWebPC = (() => {
                         </span>
                       </td>
                       <td><span class="wp-color-swatch" style="background:${esc(cat.color)}" title="${esc(cat.color)}"></span></td>
-                      <td style="font-weight:700">${esc(cat.name)}</td>
-                      <td style="color:#475569">${esc(cat.description || '—')}</td>
+                      <td style="font-weight:700">
+                        <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+                          <span>${esc(cat.name)}</span>
+                          ${isSys ? '<span class="wp-badge wp-badge-system">🔒 Sistema</span>' : ''}
+                        </span>
+                      </td>
+                      <td style="color:#475569">${esc(cat.description || (isSys ? 'Categoria especial do sistema (pagamento de crédito)' : '—'))}</td>
                       <td style="text-align:center">
-                        <label class="cf-switch" title="${cat.isActive !== false ? 'Categoria ativa' : 'Categoria inativa'}">
-                          <input type="checkbox" data-wp-cat-active="${cat.id}" ${cat.isActive !== false ? 'checked' : ''} />
+                        <label class="cf-switch" title="${isSys ? 'Categoria protegida do sistema (sempre ativa)' : (cat.isActive !== false ? 'Categoria ativa' : 'Categoria inativa')}" style="${isSys ? 'opacity:0.6;cursor:not-allowed' : ''}">
+                          <input type="checkbox" data-wp-cat-active="${cat.id}" ${cat.isActive !== false ? 'checked' : ''} ${isSys ? 'disabled' : ''} />
                           <span class="cf-switch-slider"></span>
                         </label>
                       </td>
                       <td style="text-align:center;white-space:nowrap">
                         <div style="display:inline-flex;gap:6px">
                           <button type="button" class="wp-icon-action" data-wp-edit-cat="${cat.id}" aria-label="Editar">${I.edit}</button>
-                          <button type="button" class="wp-icon-action danger" data-wp-del-cat="${cat.id}" ${inUse > 0 ? `title="Em uso por ${inUse} lançamento(s)"` : ''} aria-label="Excluir">${I.trash}</button>
+                          ${isSys
+                            ? `<button type="button" class="wp-icon-action" disabled title="Categoria protegida do sistema" aria-label="Protegida">🔒</button>`
+                            : `<button type="button" class="wp-icon-action danger" data-wp-del-cat="${cat.id}" ${inUse > 0 ? `title="Em uso por ${inUse} lançamento(s)"` : ''} aria-label="Excluir">${I.trash}</button>`}
                         </div>
                       </td>
                     </tr>
@@ -1205,6 +1463,7 @@ window.CareWebPC = (() => {
     const { D, esc } = ctx;
     const f = wpState.catForm;
     const isEdit = Boolean(wpState.editCatId);
+    const isSys = Boolean(f.isSystem);
     return `
       ${renderStandardTopbar(ctx, I.cat, 'Categorias', 'Gerencie as categorias de receitas, despesas e ambos os tipos.')}
       <div class="wp-canvas">
@@ -1212,8 +1471,8 @@ window.CareWebPC = (() => {
           <div style="display:flex;align-items:center;gap:12px;padding-bottom:14px;border-bottom:1px solid #EEF2F8">
             <button type="button" class="wp-btn-primary" style="width:40px;height:36px;padding:0;border-radius:10px" data-wp-nav="categories" aria-label="Voltar">${I.left}</button>
             <div>
-              <h2 class="wp-card-title">${isEdit ? 'Editar Categoria' : 'Nova Categoria'}</h2>
-              <div class="text-sec" style="font-size:12.5px">Defina as informações da categoria.</div>
+              <h2 class="wp-card-title">${isEdit ? 'Editar Categoria' : 'Nova Categoria'} ${isSys ? '<span class="wp-badge wp-badge-system">🔒 Sistema</span>' : ''}</h2>
+              <div class="text-sec" style="font-size:12.5px">${isSys ? 'Categoria especial do sistema: nome, ícone, cor e descrição podem ser personalizados; tipo e ativação são protegidos.' : 'Defina as informações da categoria.'}</div>
             </div>
           </div>
 
@@ -1225,11 +1484,11 @@ window.CareWebPC = (() => {
               </div>
 
               <div class="field-group">
-                <label class="field-label">Tipo da categoria <span style="color:#DC2626">*</span></label>
-                <div class="wp-cat-type-cards">
-                  <button type="button" class="wp-cat-type-card exp ${f.type === 'EXPENSE' ? 'active' : ''}" data-wpcf-type="EXPENSE">↓ Despesa</button>
-                  <button type="button" class="wp-cat-type-card inc ${f.type === 'INCOME' ? 'active' : ''}" data-wpcf-type="INCOME">↑ Receita</button>
-                  <button type="button" class="wp-cat-type-card both ${f.type === 'BOTH' ? 'active' : ''}" data-wpcf-type="BOTH">⇄ Ambas</button>
+                <label class="field-label">Tipo da categoria <span style="color:#DC2626">*</span> ${isSys ? '<span class="wp-badge wp-badge-system">Fixo em Despesa</span>' : ''}</label>
+                <div class="wp-cat-type-cards" style="${isSys ? 'opacity:0.6' : ''}">
+                  <button type="button" class="wp-cat-type-card exp ${f.type === 'EXPENSE' ? 'active' : ''}" data-wpcf-type="EXPENSE" ${isSys ? 'disabled' : ''}>↓ Despesa</button>
+                  <button type="button" class="wp-cat-type-card inc ${f.type === 'INCOME' ? 'active' : ''}" data-wpcf-type="INCOME" ${isSys ? 'disabled' : ''}>↑ Receita</button>
+                  <button type="button" class="wp-cat-type-card both ${f.type === 'BOTH' ? 'active' : ''}" data-wpcf-type="BOTH" ${isSys ? 'disabled' : ''}>⇄ Ambas</button>
                 </div>
               </div>
 
@@ -1240,14 +1499,14 @@ window.CareWebPC = (() => {
 
               <div class="field-group">
                 <label class="field-label">Status da categoria</label>
-                <div style="padding:12px 14px;border-radius:12px;background:#ECFDF5;border:1px solid #BBF7D0;display:flex;align-items:center;gap:14px">
+                <div style="padding:12px 14px;border-radius:12px;background:#ECFDF5;border:1px solid #BBF7D0;display:flex;align-items:center;gap:14px;${isSys ? 'opacity:0.7' : ''}">
                   <label class="cf-switch">
-                    <input type="checkbox" id="wpcf-active" ${f.isActive ? 'checked' : ''} />
+                    <input type="checkbox" id="wpcf-active" ${f.isActive ? 'checked' : ''} ${isSys ? 'disabled' : ''} />
                     <span class="cf-switch-slider"></span>
                   </label>
                   <div>
                     <div style="font-weight:700;font-size:13.5px;color:#162033">${f.isActive ? 'Ativa' : 'Inativa'}</div>
-                    <div style="font-size:12px;color:#475569">${f.isActive ? 'A categoria estará disponível para uso nos registros.' : 'Oculta para novos lançamentos (histórico preservado).'}</div>
+                    <div style="font-size:12px;color:#475569">${isSys ? 'Categoria especial do sistema permanece sempre ativa.' : (f.isActive ? 'A categoria estará disponível para uso nos registros.' : 'Oculta para novos lançamentos (histórico preservado).')}</div>
                   </div>
                 </div>
               </div>
@@ -1304,11 +1563,7 @@ window.CareWebPC = (() => {
   // ===== PAGE 7: Limites de Despesas =====
   function renderLimitsPage(ctx) {
     const { D, store, ui, esc, catById } = ctx;
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
-    const spentByCat = new Map();
-    sum.monthTxs.filter((t) => t.type === 'EXPENSE' && !t.isPending).forEach((t) => {
-      spentByCat.set(t.categoryId, (spentByCat.get(t.categoryId) || 0) + t.amountCents);
-    });
+    const snap = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
     const expCats = store.categories.filter((c) => c.isActive !== false && (c.type === 'EXPENSE' || c.type === 'BOTH'));
     const usedIds = new Set(store.limits.map((l) => l.categoryId));
     const availableCats = expCats.filter((c) => !usedIds.has(c.id));
@@ -1316,7 +1571,7 @@ window.CareWebPC = (() => {
     const monthLabel = `${D.MONTHS[ui.selectedMonth.month - 1]} ${ui.selectedMonth.year}`;
 
     return `
-      ${renderStandardTopbar(ctx, I.lim, 'Limites de Despesas', `Defina quanto você quer gastar por categoria em ${monthLabel}.`)}
+      ${renderStandardTopbar(ctx, I.lim, 'Limites de Despesas', `Controle o consumo em ${monthLabel} (pagas + crédito). Para Despesas no Crédito, o limite acompanha a dívida acumulada.`)}
       <div class="wp-canvas wp-canvas-narrow">
         <section class="wp-card">
           <div class="wp-card-head">
@@ -1324,7 +1579,7 @@ window.CareWebPC = (() => {
               <button type="button" class="wp-btn-primary" style="width:38px;height:34px;padding:0;border-radius:9px" data-wp-nav="home">${I.left}</button>
               <div>
                 <h2 class="wp-card-title">Limites por Categoria</h2>
-                <div class="text-sec" style="font-size:12px">Acompanhe o uso de cada limite e ajuste seus valores quando precisar.</div>
+                <div class="text-sec" style="font-size:12px">Categorias comuns somam pagas + compras no crédito. Despesas no Crédito define teto sobre a dívida acumulada.</div>
               </div>
             </div>
             <select id="wp-month-select" class="wp-input-sm" style="width:auto;font-weight:700">${buildMonthOptions(ui.selectedMonth, D)}</select>
@@ -1333,26 +1588,45 @@ window.CareWebPC = (() => {
           <div style="display:flex;flex-direction:column;gap:12px">
             ${store.limits.length ? store.limits.map((lim) => {
               const cat = catById(lim.categoryId);
-              const spent = spentByCat.get(lim.categoryId) || 0;
+              const isCreditCat = D.isCreditPaymentCategory(cat);
+              const c = snap.consumptionByCat.get(lim.categoryId) || { paidCents: 0, creditCents: 0, totalCents: 0 };
+              const spent = isCreditCat ? snap.creditDebt : c.totalCents;
+              const avail = Math.max(0, lim.limitCents - spent);
               const pct = lim.limitCents > 0 ? Math.round((spent / lim.limitCents) * 100) : 0;
               const warn = pct >= 80;
-              const barColor = pct >= 100 ? '#DC2626' : warn ? '#EA580C' : '#16A34A';
+              const barColor = pct >= 100 ? '#DC2626' : warn ? '#EA580C' : (isCreditCat ? '#2455D6' : '#16A34A');
+              const paidPct = !isCreditCat && lim.limitCents > 0 ? Math.min(100, (c.paidCents / lim.limitCents) * 100) : 0;
+              const credPct = !isCreditCat && lim.limitCents > 0 ? Math.min(100 - paidPct, (c.creditCents / lim.limitCents) * 100) : 0;
+              const showDual = !isCreditCat && c.creditCents > 0 && !warn;
               return `
                 <div style="border:1px solid #E2E9F4;border-radius:14px;padding:14px 16px;background:#FAFBFD">
                   <div style="display:flex;align-items:center;gap:12px">
                     <span class="cat-badge" style="width:40px;height:40px;background:${esc(cat.color)}22;color:${esc(cat.color)}">${D.renderIconSvg(cat.iconKey, 19, cat.color)}</span>
                     <div style="flex:1;min-width:0">
-                      <div style="display:flex;justify-content:space-between;align-items:center">
-                        <span style="font-weight:700;font-size:14.5px">${esc(cat.name)}</span>
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                        <span style="font-weight:700;font-size:14.5px;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+                          <span>${esc(cat.name)}</span>
+                          ${isCreditCat ? '<span class="wp-badge wp-badge-credit" style="font-size:10.5px;padding:2px 8px">Dívida acumulada</span>' : ''}
+                        </span>
                         <span style="font-weight:800;font-size:14px;color:${barColor}">${pct}%</span>
                       </div>
                       <div style="font-size:12.5px;color:#64748B">${esc(D.formatBrl(spent))} de ${esc(D.formatBrl(lim.limitCents))}</div>
-                      <div class="progress-track" style="margin-top:8px"><div class="progress-fill" style="width:${Math.min(100, pct)}%;background:${barColor}"></div></div>
+                      ${showDual ? `
+                        <div class="progress-track dual" style="margin-top:8px">
+                          <div class="progress-fill" style="width:${paidPct}%;background:#16A34A;border-radius:999px 0 0 999px"></div>
+                          <div class="progress-fill-credit" style="width:${credPct}%;border-radius:0 999px 999px 0"></div>
+                        </div>
+                      ` : `<div class="progress-track" style="margin-top:8px"><div class="progress-fill" style="width:${Math.min(100, pct)}%;background:${barColor}"></div></div>`}
+                      <div style="font-size:11.5px;color:#475569;margin-top:6px">
+                        ${isCreditCat
+                          ? `Teto pessoal da dívida no crédito · Disponível: <b>${esc(D.formatBrl(avail))}</b>`
+                          : `Realizadas: <b>${esc(D.formatBrl(c.paidCents, { dropZeroCents: true }))}</b> · No crédito: <b style="color:#1D4ED8">${esc(D.formatBrl(c.creditCents, { dropZeroCents: true }))}</b> · Disponível: <b>${esc(D.formatBrl(avail, { dropZeroCents: true }))}</b>`}
+                      </div>
                     </div>
                     <button type="button" class="wp-icon-action" data-wp-edit-limit="${lim.categoryId}" aria-label="Editar limite">${I.edit}</button>
                     <button type="button" class="wp-icon-action danger" data-wp-del-limit="${lim.categoryId}" aria-label="Excluir limite">${I.trash}</button>
                   </div>
-                  ${warn ? `<div class="amber-banner" style="margin-top:10px"><span style="color:#D97706;font-weight:800">⚠</span><span>${pct >= 100 ? `Você ultrapassou o limite desta categoria (${pct}%).` : `Você já usou ${pct}% do limite desta categoria.`}</span></div>` : ''}
+                  ${warn ? `<div class="amber-banner" style="margin-top:10px"><span style="color:#D97706;font-weight:800">⚠</span><span>${pct >= 100 ? (isCreditCat ? `Sua dívida no crédito ultrapassou o limite definido (${pct}%).` : `Você ultrapassou o limite desta categoria (${pct}%).`) : (isCreditCat ? `Sua dívida no crédito já atingiu ${pct}% do limite.` : `Você já usou ${pct}% do limite desta categoria.`)}</span></div>` : ''}
                 </div>
               `;
             }).join('') : '<div class="text-sec" style="padding:20px;text-align:center">Nenhum limite cadastrado. Adicione seu primeiro limite abaixo.</div>'}
@@ -1364,14 +1638,14 @@ window.CareWebPC = (() => {
             <span class="wp-btn-primary" style="width:32px;height:32px;padding:0;border-radius:9px">${I.plus}</span>
             <div>
               <h2 class="wp-card-title" style="font-size:16px">Novo Limite</h2>
-              <div class="text-sec" style="font-size:12px">Defina um limite de gastos para uma categoria.</div>
+              <div class="text-sec" style="font-size:12px">Defina um limite de gastos por categoria ou um teto para a dívida no crédito.</div>
             </div>
           </div>
           <div class="grid-2">
             <div class="field-group">
               <label class="field-label" for="wp-lim-cat">Categoria <span style="color:#DC2626">*</span></label>
               <select id="wp-lim-cat" class="input-control" style="background:#fff;height:44px">
-                ${dropdownCats.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}
+                ${dropdownCats.map((c) => `<option value="${c.id}">${esc(c.name)}${D.isCreditPaymentCategory(c) ? ' (Dívida acumulada)' : ''}</option>`).join('')}
               </select>
             </div>
             <div class="field-group">
@@ -1523,18 +1797,18 @@ window.CareWebPC = (() => {
   // ===== PAGE 9: Relatórios Hub =====
   function renderReportsHub(ctx) {
     const { D, store, ui, esc, catById } = ctx;
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
-    const spentByCat = new Map();
-    sum.monthTxs.filter((t) => t.type === 'EXPENSE' && !t.isPending).forEach((t) => {
-      spentByCat.set(t.categoryId, (spentByCat.get(t.categoryId) || 0) + t.amountCents);
-    });
+    const sum = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
 
     const otherReports = [
+      ['credit_statement', 'Extrato do crédito', 'Saldo anterior, novos créditos, pagamentos e dívida acumulada mês a mês.', '#DBEAFE', '#1D4ED8', '💳'],
+      ['future_installments', 'Parcelas futuras', 'Compromissos de compras no crédito nos próximos meses.', '#EEF2FF', '#4338CA', '📅'],
+      ['credit_by_cat', 'Crédito por categoria', 'Distribuição das compras no crédito por categoria original no mês.', '#E0E7FF', '#2455D6', '◔'],
+      ['consumption_vs_cash', 'Consumo × desembolso', 'Compare o consumo total do mês com o que realmente saiu do caixa.', '#FEF3C7', '#B45309', '⚖'],
       ['income_by_cat', 'Receitas por categoria', 'Detalhamento de todas as receitas por categoria.', '#DCFCE7', '#16A34A', '↗'],
       ['expense_by_period', 'Despesas por período', 'Total de gastos em um período personalizado.', '#FEE2E2', '#DC2626', '▦'],
       ['receivable', 'A receber', 'Lista e totais de valores que você tem a receber.', '#DBEAFE', '#2563EB', '◷'],
-      ['payable', 'A pagar', 'Lista e totais de valores que você tem a pagar.', '#FEF3C7', '#D97706', '◷'],
-      ['cashflow', 'Fluxo de caixa', 'Entradas e saídas de dinheiro dia a dia.', '#F3E8FF', '#7C3AED', '⇄'],
+      ['payable', 'A pagar', 'Lista de pendentes + dívida acumulada no crédito.', '#FEF3C7', '#D97706', '◷'],
+      ['cashflow', 'Fluxo de caixa', 'Entradas e saídas reais de dinheiro dia a dia.', '#F3E8FF', '#7C3AED', '⇄'],
       ['compare', 'Comparativo de períodos', 'Compare receitas e despesas entre meses.', '#DBEAFE', '#1D4ED8', '▮'],
       ['top_expenses', 'Top despesas', 'As maiores despesas registradas no mês.', '#FEF3C7', '#D97706', '★'],
       ['export_all', 'Exportar dados', 'Gere um relatório em CSV, JSON ou impressão.', '#E0E7FF', '#1D35A8', '↓']
@@ -1558,20 +1832,21 @@ window.CareWebPC = (() => {
                 <span style="font-weight:700;font-size:14px">Resumo financeiro</span>
                 <span class="text-muted">${I.right}</span>
               </div>
-              <div class="text-sec" style="font-size:11.5px">Visão geral de receitas, despesas e saldo do período.</div>
-              <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;font-size:13px">
+              <div class="text-sec" style="font-size:11.5px">Visão geral de receitas, despesas e crédito do período.</div>
+              <div style="display:flex;flex-direction:column;gap:7px;margin-top:6px;font-size:13px">
                 <div style="display:flex;justify-content:space-between"><span class="text-sec">Receitas</span><b class="text-green">${esc(D.formatBrl(sum.realizedIncome))}</b></div>
-                <div style="display:flex;justify-content:space-between"><span class="text-sec">Despesas</span><b class="text-red">${esc(D.formatBrl(sum.realizedExpense))}</b></div>
-                <div style="border-top:1px solid #EEF2F8;padding-top:8px;display:flex;justify-content:space-between"><b>Saldo</b><b style="color:#1B41C4">${esc(D.formatBrl(sum.balance))}</b></div>
+                <div style="display:flex;justify-content:space-between"><span class="text-sec">Despesas (caixa)</span><b class="text-red">${esc(D.formatBrl(sum.realizedExpense))}</b></div>
+                <div style="display:flex;justify-content:space-between"><span class="text-sec">Crédito acumulado</span><b style="color:#1D4ED8">${esc(D.formatBrl(sum.creditDebt))}</b></div>
+                <div style="border-top:1px solid #EEF2F8;padding-top:7px;display:flex;justify-content:space-between"><b>Saldo</b><b style="color:#1B41C4">${esc(D.formatBrl(sum.balance))}</b></div>
               </div>
             </button>
 
             <button type="button" class="wp-rep-card" data-wp-report="expense_by_cat">
               <div style="display:flex;justify-content:space-between;align-items:center">
-                <span style="font-weight:700;font-size:14px">Despesas por categoria</span>
+                <span style="font-weight:700;font-size:14px">Consumo por categoria</span>
                 <span class="text-muted">${I.right}</span>
               </div>
-              <div class="text-sec" style="font-size:11.5px">Saiba onde você mais gasta.</div>
+              <div class="text-sec" style="font-size:11.5px">Despesas pagas + compras no crédito.</div>
               ${renderCategoryDonutBlock(ctx, { compact: true })}
             </button>
 
@@ -1580,7 +1855,7 @@ window.CareWebPC = (() => {
                 <span style="font-weight:700;font-size:14px">Evolução mensal</span>
                 <span class="text-muted">${I.right}</span>
               </div>
-              <div class="text-sec" style="font-size:11.5px">Compare receitas e despesas ao longo dos meses.</div>
+              <div class="text-sec" style="font-size:11.5px">Compare receitas e desembolsos ao longo dos meses.</div>
               ${renderSixMonthBarsSvg(ctx, { compact: true })}
             </button>
 
@@ -1593,9 +1868,10 @@ window.CareWebPC = (() => {
               <div style="display:flex;flex-direction:column;gap:8px;margin-top:4px">
                 ${store.limits.length ? store.limits.slice(0, 4).map((l) => {
                   const cat = catById(l.categoryId);
-                  const spent = spentByCat.get(l.categoryId) || 0;
+                  const isCreditCat = D.isCreditPaymentCategory(cat);
+                  const spent = isCreditCat ? sum.creditDebt : (sum.consumptionByCat.get(l.categoryId)?.totalCents || 0);
                   const pct = l.limitCents > 0 ? Math.round((spent / l.limitCents) * 100) : 0;
-                  const col = pct >= 100 ? '#DC2626' : pct >= 80 ? '#EA580C' : '#16A34A';
+                  const col = pct >= 100 ? '#DC2626' : pct >= 80 ? '#EA580C' : (isCreditCat ? '#2455D6' : '#16A34A');
                   return `
                     <div>
                       <div style="display:flex;justify-content:space-between;font-size:12px">
@@ -1614,7 +1890,7 @@ window.CareWebPC = (() => {
         <section class="wp-card">
           <div style="margin-bottom:14px">
             <h2 class="wp-card-title">Outros relatórios</h2>
-            <div class="text-sec" style="font-size:12px;margin-top:2px">Relatórios específicos para análises mais detalhadas.</div>
+            <div class="text-sec" style="font-size:12px;margin-top:2px">Relatórios específicos de crédito, consumo e fluxo de caixa.</div>
           </div>
           <div class="wp-rep-other-grid">
             ${otherReports.map(([key, title, sub, bg, fg, sym]) => `
@@ -1643,7 +1919,7 @@ window.CareWebPC = (() => {
 
   function openReportDetailModal(ctx, reportKey) {
     const { D, store, ui, esc, catById, openModal, closeModal } = ctx;
-    const sum = D.computeMonthSummary(store.transactions, ui.selectedMonth);
+    const sum = D.computeFinancialSnapshot(store.transactions, store.categories, ui.selectedMonth);
     const monthLabel = `${D.MONTHS[ui.selectedMonth.month - 1]} ${ui.selectedMonth.year}`;
 
     if (reportKey === 'export_all') {
@@ -1669,37 +1945,144 @@ window.CareWebPC = (() => {
     let title = 'Relatório';
     let rowsHtml = '';
     let exportList = sum.monthTxs;
+    let customCsvHandler = null;
 
-    if (reportKey === 'income_by_cat' || reportKey === 'expense_by_cat') {
-      const targetType = reportKey === 'income_by_cat' ? 'INCOME' : 'EXPENSE';
-      title = targetType === 'INCOME' ? `Receitas por categoria · ${monthLabel}` : `Despesas por categoria · ${monthLabel}`;
-      const txs = sum.monthTxs.filter((t) => t.type === targetType && !t.isPending);
+    if (reportKey === 'credit_statement') {
+      title = `Extrato do crédito · últimos 6 meses até ${monthLabel}`;
+      const stmt = D.computeCreditStatement(store.transactions, store.categories, ui.selectedMonth, 6);
+      rowsHtml = `
+        <div style="display:grid;grid-template-columns:82px 1fr 1fr 1fr 1fr;gap:6px;font-size:11px;color:#64748B;font-weight:700;padding-bottom:6px;border-bottom:1px solid #E2E9F4">
+          <span>Mês</span><span style="text-align:right">Anterior</span><span style="text-align:right">Novo crédito</span><span style="text-align:right">Pagamento</span><span style="text-align:right">Dívida final</span>
+        </div>
+        ${stmt.map((r) => `
+          <div style="display:grid;grid-template-columns:82px 1fr 1fr 1fr 1fr;gap:6px;padding:8px 0;border-bottom:1px solid #EEF2F8;font-size:12px;align-items:center">
+            <b>${esc(D.MONTHS_SHORT[r.ym.month - 1])}/${r.ym.year}</b>
+            <span style="text-align:right;color:#475569">${esc(D.formatBrl(r.prevDebt, { dropZeroCents: true }))}</span>
+            <span style="text-align:right;color:#1D4ED8;font-weight:700">${esc(D.formatBrl(r.newCredit, { dropZeroCents: true }))}</span>
+            <span style="text-align:right;color:#16A34A;font-weight:700">${esc(D.formatBrl(r.paid, { dropZeroCents: true }))}</span>
+            <b style="text-align:right;color:${r.endDebt > 0 ? '#DC2626' : '#16A34A'}">${esc(D.formatBrl(r.endDebt, { dropZeroCents: true }))}</b>
+          </div>
+        `).join('')}
+        <div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:#EFF4FF;display:flex;justify-content:space-between;font-size:12.5px">
+          <span>Parcelas futuras após ${esc(monthLabel)}: <b>${esc(D.formatBrl(sum.creditFutureInstallments))}</b></span>
+          <b style="color:#1D4ED8">Compromissos: ${esc(D.formatBrl(sum.creditTotalCommitments))}</b>
+        </div>
+      `;
+      customCsvHandler = () => {
+        const header = ['Mês', 'Saldo anterior (R$)', 'Novo crédito (R$)', 'Pagamentos (R$)', 'Dívida final (R$)'];
+        const csvRows = stmt.map((r) => [
+          `${D.MONTHS_SHORT[r.ym.month - 1]}/${r.ym.year}`,
+          (r.prevDebt / 100).toFixed(2).replace('.', ','),
+          (r.newCredit / 100).toFixed(2).replace('.', ','),
+          (r.paid / 100).toFixed(2).replace('.', ','),
+          (r.endDebt / 100).toFixed(2).replace('.', ',')
+        ].map((v) => `"${v}"`).join(';'));
+        downloadFile('extrato-credito.csv', '\uFEFF' + [header.join(';'), ...csvRows].join('\r\n'), 'text/csv;charset=utf-8');
+        ctx.showToast('Extrato do crédito exportado em CSV.');
+      };
+    } else if (reportKey === 'future_installments') {
+      title = `Parcelas futuras no crédito · após ${monthLabel}`;
+      const groups = D.computeFutureInstallmentsByMonth(store.transactions, ui.selectedMonth);
+      exportList = groups.flatMap((g) => g.items);
+      const grandTotal = groups.reduce((s, g) => s + g.totalCents, 0);
+      rowsHtml = groups.length ? `
+        ${groups.map((g) => `
+          <div style="margin-bottom:10px;border:1px solid #E2E9F4;border-radius:12px;overflow:hidden">
+            <div style="background:#F4F7FC;padding:8px 12px;display:flex;justify-content:space-between;font-size:12.5px;font-weight:700">
+              <span>${esc(D.MONTHS[g.ym.month - 1])} ${g.ym.year} (${g.items.length})</span>
+              <span style="color:#4338CA">${esc(D.formatBrl(g.totalCents))}</span>
+            </div>
+            ${g.items.map((t) => {
+              const tag = D.formatInstallmentTag(t);
+              return `<div style="display:flex;justify-content:space-between;gap:8px;padding:7px 12px;border-top:1px solid #EEF2F8;font-size:12px">
+                <span>${esc(D.formatDateBr(t.year, t.month, t.day))} · <b>${esc(catById(t.categoryId).name)}</b> ${t.note ? '— ' + esc(t.note) : ''} ${tag ? `<span style="color:#4338CA;font-weight:700">(${esc(tag)})</span>` : ''}</span>
+                <b style="color:#1D4ED8">${esc(D.formatBrl(t.amountCents))}</b>
+              </div>`;
+            }).join('')}
+          </div>
+        `).join('')}
+        <div style="padding:10px 12px;border-radius:10px;background:#EEF2FF;display:flex;justify-content:space-between;font-size:13px;font-weight:700">
+          <span>Total de parcelas futuras</span>
+          <span style="color:#4338CA">${esc(D.formatBrl(grandTotal))}</span>
+        </div>
+      ` : '<div class="text-sec">Nenhuma parcela futura no crédito após este mês.</div>';
+    } else if (reportKey === 'credit_by_cat') {
+      title = `Crédito por categoria · ${monthLabel}`;
+      const creditTxs = sum.monthTxs.filter((t) => t.isCredit);
+      exportList = creditTxs;
+      const map = new Map();
+      creditTxs.forEach((t) => map.set(t.categoryId, (map.get(t.categoryId) || 0) + t.amountCents));
+      const items = Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+      const tot = items.reduce((s, [, v]) => s + v, 0);
+      rowsHtml = items.length
+        ? items.map(([cid, v]) => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #EEF2F8"><span><b>${esc(catById(cid).name)}</b> (${tot ? Math.round((v / tot) * 100) : 0}%)</span><b style="color:#1D4ED8">${esc(D.formatBrl(v))}</b></div>`).join('')
+          + `<div style="display:flex;justify-content:space-between;padding:10px 0 0;font-weight:800"><span>Total no crédito em ${esc(monthLabel)}</span><span style="color:#1D4ED8">${esc(D.formatBrl(tot))}</span></div>`
+        : '<div class="text-sec">Nenhuma compra no crédito registrada neste mês.</div>';
+    } else if (reportKey === 'consumption_vs_cash') {
+      title = `Consumo × desembolso · ${monthLabel}`;
+      const diff = sum.totalConsumption - sum.realizedExpense;
+      rowsHtml = `
+        <div style="display:flex;flex-direction:column;gap:10px;font-size:13px">
+          <div style="padding:12px;border-radius:12px;background:#F4F7FC;border:1px solid #E2E9F4;display:flex;flex-direction:column;gap:6px">
+            <div style="font-weight:800;color:#162033">Consumo do mês (por categoria)</div>
+            <div style="display:flex;justify-content:space-between"><span class="text-sec">Despesas normais pagas</span><b>${esc(D.formatBrl(sum.totalMonthPaidNormal))}</b></div>
+            <div style="display:flex;justify-content:space-between"><span class="text-sec">Compras no crédito no mês</span><b style="color:#1D4ED8">${esc(D.formatBrl(sum.creditMonthNew))}</b></div>
+            <div style="display:flex;justify-content:space-between;border-top:1px solid #DCE5F2;padding-top:6px"><b>Total consumido</b><b>${esc(D.formatBrl(sum.totalConsumption))}</b></div>
+          </div>
+          <div style="padding:12px;border-radius:12px;background:#FEF2F2;border:1px solid #FECACA;display:flex;flex-direction:column;gap:6px">
+            <div style="font-weight:800;color:#991B1B">Desembolso real de caixa</div>
+            <div style="display:flex;justify-content:space-between"><span class="text-sec">Despesas normais pagas</span><b>${esc(D.formatBrl(sum.totalMonthPaidNormal))}</b></div>
+            <div style="display:flex;justify-content:space-between"><span class="text-sec">Pagamentos de crédito confirmados</span><b class="text-green">${esc(D.formatBrl(sum.creditMonthPaid))}</b></div>
+            <div style="display:flex;justify-content:space-between;border-top:1px solid #FCA5A5;padding-top:6px"><b>Total desembolsado (caixa)</b><b class="text-red">${esc(D.formatBrl(sum.realizedExpense))}</b></div>
+          </div>
+          <div style="padding:10px 12px;border-radius:10px;background:#EFF4FF;display:flex;justify-content:space-between;font-weight:700">
+            <span>Diferença (Consumo − Desembolso)</span>
+            <span style="color:${diff > 0 ? '#1D4ED8' : '#16A34A'}">${esc(D.formatBrl(diff, { showSign: true }))}</span>
+          </div>
+        </div>
+      `;
+    } else if (reportKey === 'income_by_cat') {
+      title = `Receitas por categoria · ${monthLabel}`;
+      const txs = sum.monthTxs.filter((t) => t.type === 'INCOME' && !t.isPending);
       exportList = txs;
       const map = new Map();
       txs.forEach((t) => map.set(t.categoryId, (map.get(t.categoryId) || 0) + t.amountCents));
       const items = Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
       const tot = items.reduce((s, [, v]) => s + v, 0);
       rowsHtml = items.length
-        ? items.map(([cid, v]) => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #EEF2F8"><span><b>${esc(catById(cid).name)}</b> (${tot ? Math.round((v / tot) * 100) : 0}%)</span><b style="color:${targetType === 'INCOME' ? '#16A34A' : '#DC2626'}">${esc(D.formatBrl(v))}</b></div>`).join('')
-        : '<div class="text-sec">Sem lançamentos realizados neste mês.</div>';
+        ? items.map(([cid, v]) => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #EEF2F8"><span><b>${esc(catById(cid).name)}</b> (${tot ? Math.round((v / tot) * 100) : 0}%)</span><b class="text-green">${esc(D.formatBrl(v))}</b></div>`).join('')
+        : '<div class="text-sec">Sem receitas realizadas neste mês.</div>';
+    } else if (reportKey === 'expense_by_cat') {
+      title = `Consumo por categoria · ${monthLabel}`;
+      const txs = sum.monthTxs.filter((t) => t.type === 'EXPENSE' && !t.isPending && t.categoryId !== sum.creditCatId);
+      exportList = txs;
+      const items = Array.from(sum.consumptionByCat.entries()).sort((a, b) => b[1].totalCents - a[1].totalCents);
+      const tot = sum.totalConsumption;
+      rowsHtml = items.length
+        ? items.map(([cid, c]) => `<div style="display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid #EEF2F8"><span><b>${esc(catById(cid).name)}</b> (${tot ? Math.round((c.totalCents / tot) * 100) : 0}%)${c.creditCents > 0 ? ` <span style="font-size:11px;color:#1D4ED8">· crédito ${esc(D.formatBrl(c.creditCents, { dropZeroCents: true }))}</span>` : ''}</span><b class="text-red">${esc(D.formatBrl(c.totalCents))}</b></div>`).join('')
+        : '<div class="text-sec">Sem despesas registradas neste mês.</div>';
     } else if (reportKey === 'receivable' || reportKey === 'payable') {
       const isRec = reportKey === 'receivable';
       title = isRec ? `A receber · ${monthLabel}` : `A pagar · ${monthLabel}`;
-      const txs = sum.monthTxs.filter((t) => t.isPending && t.type === (isRec ? 'INCOME' : 'EXPENSE'));
+      const txs = sum.monthTxs.filter((t) => t.isPending && t.type === (isRec ? 'INCOME' : 'EXPENSE') && !t.isCredit);
       exportList = txs;
-      rowsHtml = txs.length
-        ? txs.map((t) => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #EEF2F8"><span>${esc(D.formatDateBr(t.year, t.month, t.day))} · <b>${esc(catById(t.categoryId).name)}</b> ${t.note ? '— ' + esc(t.note) : ''}</span><b style="color:${isRec ? '#2563EB' : '#D97706'}">${esc(D.formatBrl(t.amountCents))}</b></div>`).join('')
+      const listHtml = txs.map((t) => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #EEF2F8"><span>${esc(D.formatDateBr(t.year, t.month, t.day))} · <b>${esc(catById(t.categoryId).name)}</b> ${t.note ? '— ' + esc(t.note) : ''}</span><b style="color:${isRec ? '#2563EB' : '#D97706'}">${esc(D.formatBrl(t.amountCents))}</b></div>`).join('');
+      const creditLine = !isRec && sum.creditDebt > 0
+        ? `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #EEF2F8;background:#EFF4FF;padding-left:8px;padding-right:8px;border-radius:8px;margin-top:6px"><span>💳 <b>Despesas no Crédito</b> (dívida acumulada)</span><b style="color:#1D4ED8">${esc(D.formatBrl(sum.creditDebt))}</b></div>`
+        : '';
+      rowsHtml = (listHtml || creditLine)
+        ? `${listHtml}${creditLine}<div style="display:flex;justify-content:space-between;padding-top:10px;font-weight:800"><span>Total</span><span>${esc(D.formatBrl(isRec ? sum.pendingReceivable : sum.pendingPayable))}</span></div>`
         : '<div class="text-sec">Nenhum valor pendente neste mês.</div>';
     } else if (reportKey === 'top_expenses') {
       title = `Top despesas · ${monthLabel}`;
-      const txs = sum.monthTxs.filter((t) => t.type === 'EXPENSE').sort((a, b) => b.amountCents - a.amountCents).slice(0, 10);
+      const txs = sum.monthTxs.filter((t) => t.type === 'EXPENSE' && t.categoryId !== sum.creditCatId).sort((a, b) => b.amountCents - a.amountCents).slice(0, 10);
       exportList = txs;
       rowsHtml = txs.length
-        ? txs.map((t, idx) => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #EEF2F8"><span><b>#${idx + 1}</b> ${esc(catById(t.categoryId).name)} ${t.note ? '· ' + esc(t.note) : ''} (${esc(D.formatDateBr(t.year, t.month, t.day))})</span><b class="text-red">-${esc(D.formatBrl(t.amountCents))}</b></div>`).join('')
+        ? txs.map((t, idx) => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #EEF2F8"><span><b>#${idx + 1}</b> ${esc(catById(t.categoryId).name)} ${t.isCredit ? '<span style="color:#1D4ED8;font-size:11px;font-weight:700">[Crédito]</span>' : ''} ${t.note ? '· ' + esc(t.note) : ''} (${esc(D.formatDateBr(t.year, t.month, t.day))})</span><b class="text-red">-${esc(D.formatBrl(t.amountCents))}</b></div>`).join('')
         : '<div class="text-sec">Sem despesas neste mês.</div>';
     } else if (reportKey === 'cashflow') {
       title = `Fluxo de caixa diário · ${monthLabel}`;
-      const sorted = [...sum.monthTxs].filter((t) => !t.isPending).sort((a, b) => (a.day - b.day) || (a.id - b.id));
+      const sorted = [...sum.monthTxs].filter((t) => !t.isPending && !t.isCredit).sort((a, b) => (a.day - b.day) || (a.id - b.id));
       exportList = sorted;
       let acc = 0;
       rowsHtml = sorted.length
@@ -1707,13 +2090,13 @@ window.CareWebPC = (() => {
             acc += t.type === 'INCOME' ? t.amountCents : -t.amountCents;
             return `<div style="display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid #EEF2F8;font-size:12.5px"><span>${esc(D.formatDateBr(t.year, t.month, t.day))} · <b>${esc(catById(t.categoryId).name)}</b></span><span style="color:${t.type === 'INCOME' ? '#16A34A' : '#DC2626'};font-weight:700">${esc(D.formatBrl(t.type === 'INCOME' ? t.amountCents : -t.amountCents, { showSign: t.type === 'INCOME' }))}</span><span style="color:#1B41C4;font-weight:700">Saldo: ${esc(D.formatBrl(acc))}</span></div>`;
           }).join('')
-        : '<div class="text-sec">Sem movimentações realizadas neste mês.</div>';
+        : '<div class="text-sec">Sem movimentações de caixa neste mês.</div>';
     } else if (reportKey === 'compare') {
       title = 'Comparativo dos últimos 6 meses';
       const rows = [];
       for (let off = -5; off <= 0; off++) {
         const ym = D.shiftMonth(ui.selectedMonth, off);
-        const s = D.computeMonthSummary(store.transactions, ym);
+        const s = D.computeFinancialSnapshot(store.transactions, store.categories, ym);
         rows.push(`<div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:8px;padding:8px 0;border-bottom:1px solid #EEF2F8;font-size:12.5px"><b>${esc(D.MONTHS_SHORT[ym.month - 1])}/${ym.year}</b><span class="text-green">${esc(D.formatBrl(s.realizedIncome))}</span><span class="text-red">${esc(D.formatBrl(s.realizedExpense))}</span><b style="color:#1B41C4">${esc(D.formatBrl(s.balance))}</b></div>`);
       }
       rowsHtml = `<div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:8px;font-size:11.5px;color:#64748B;font-weight:700;padding-bottom:6px"><span>Mês</span><span>Receitas</span><span>Despesas</span><span>Saldo</span></div>` + rows.join('');
@@ -1725,10 +2108,12 @@ window.CareWebPC = (() => {
       rowsHtml = `
         <div style="display:flex;flex-direction:column;gap:8px;font-size:13.5px">
           <div style="display:flex;justify-content:space-between"><span>Receitas realizadas</span><b class="text-green">${esc(D.formatBrl(sum.realizedIncome))}</b></div>
-          <div style="display:flex;justify-content:space-between"><span>Despesas realizadas</span><b class="text-red">${esc(D.formatBrl(sum.realizedExpense))}</b></div>
+          <div style="display:flex;justify-content:space-between"><span>Despesas realizadas (caixa)</span><b class="text-red">${esc(D.formatBrl(sum.realizedExpense))}</b></div>
           <div style="display:flex;justify-content:space-between"><span>Saldo atual</span><b style="color:#1B41C4">${esc(D.formatBrl(sum.balance))}</b></div>
           <div style="display:flex;justify-content:space-between"><span>A receber</span><b>${esc(D.formatBrl(sum.pendingReceivable))}</b></div>
-          <div style="display:flex;justify-content:space-between"><span>A pagar</span><b>${esc(D.formatBrl(sum.pendingPayable))}</b></div>
+          <div style="display:flex;justify-content:space-between"><span>A pagar (incl. crédito)</span><b>${esc(D.formatBrl(sum.pendingPayable))}</b></div>
+          <div style="display:flex;justify-content:space-between"><span>💳 Despesas no Crédito (dívida acumulada)</span><b style="color:#1D4ED8">${esc(D.formatBrl(sum.creditDebt))}</b></div>
+          <div style="display:flex;justify-content:space-between"><span>📅 Parcelas futuras no crédito</span><b style="color:#4338CA">${esc(D.formatBrl(sum.creditFutureInstallments))}</b></div>
           <div style="display:flex;justify-content:space-between;border-top:1px solid #EEF2F8;padding-top:8px"><b>Saldo previsto</b><b style="color:#1B41C4">${esc(D.formatBrl(sum.projectedBalance))}</b></div>
         </div>
       `;
@@ -1736,13 +2121,16 @@ window.CareWebPC = (() => {
 
     openModal(`
       <h3>${esc(title)}</h3>
-      <div style="max-height:360px;overflow-y:auto">${rowsHtml}</div>
+      <div style="max-height:380px;overflow-y:auto">${rowsHtml}</div>
       <div class="grid-2" style="margin-top:6px">
         <button type="button" class="wp-btn-outline" id="wpr-csv" style="height:40px">${I.download}<span>Export CSV</span></button>
         <button type="button" class="wp-btn-primary" id="wpr-close" style="height:40px">Fechar</button>
       </div>
     `);
-    document.getElementById('wpr-csv').addEventListener('click', () => exportTransactionsCsv(ctx, exportList));
+    document.getElementById('wpr-csv').addEventListener('click', () => {
+      if (customCsvHandler) customCsvHandler();
+      else exportTransactionsCsv(ctx, exportList);
+    });
     document.getElementById('wpr-close').addEventListener('click', closeModal);
   }
 
@@ -2291,11 +2679,15 @@ window.CareWebPC = (() => {
       });
     });
 
-    // Global + Adicionar modal button
+    // Global + Adicionar modal button & Dashboard Pay Credit shortcut
     ['wp-open-add-tx', 'wp-quick-add-tx'].forEach((id) => {
       const btn = document.getElementById(id);
       if (btn) btn.addEventListener('click', () => openTxModal(ctx));
     });
+    const dashPayCredit = document.getElementById('wp-dash-pay-credit');
+    if (dashPayCredit) {
+      dashPayCredit.addEventListener('click', () => openTxModal(ctx, { presetCreditPayment: true }));
+    }
 
     // Notification bell -> Sticky Notes, Tasks & Reminders Drawer
     const bellBtn = document.getElementById('wp-bell-btn');
@@ -2455,7 +2847,7 @@ window.CareWebPC = (() => {
     if (openNewCat) {
       openNewCat.addEventListener('click', () => {
         wpState.editCatId = null;
-        wpState.catForm = { name: '', type: 'EXPENSE', iconKey: 'restaurant', color: '#E55353', description: '', isActive: true, error: '', saving: false };
+        wpState.catForm = { name: '', type: 'EXPENSE', iconKey: 'restaurant', color: '#E55353', description: '', isActive: true, isSystem: false, error: '', saving: false };
         navigate('new_category');
       });
     }
@@ -2471,6 +2863,7 @@ window.CareWebPC = (() => {
           color: cat.color,
           description: cat.description || '',
           isActive: cat.isActive !== false,
+          isSystem: Boolean(cat.isSystem),
           error: '',
           saving: false
         };
@@ -2480,10 +2873,15 @@ window.CareWebPC = (() => {
     document.querySelectorAll('[data-wp-cat-active]').forEach((cb) => {
       cb.addEventListener('change', async (e) => {
         const id = Number(cb.dataset.wpCatActive);
+        const cat = store.categories.find((c) => c.id === id);
+        if (cat?.isSystem) {
+          e.target.checked = true;
+          showToast('A categoria especial do sistema não pode ser desativada.');
+          return;
+        }
         const nextActive = e.target.checked;
         const { data: updated, error } = await SB.setCategoryActive(id, nextActive);
         if (error) { e.target.checked = !nextActive; showToast(error); return; }
-        const cat = store.categories.find((c) => c.id === id);
         if (cat) Object.assign(cat, updated);
         D.saveStore(store);
         showToast(nextActive ? 'Categoria ativada.' : 'Categoria desativada.');
@@ -2493,6 +2891,8 @@ window.CareWebPC = (() => {
     document.querySelectorAll('[data-wp-del-cat]').forEach((b) => {
       b.addEventListener('click', async () => {
         const id = Number(b.dataset.wpDelCat);
+        const cat = store.categories.find((c) => c.id === id);
+        if (cat?.isSystem) { showToast('A categoria especial do sistema não pode ser excluída.'); return; }
         const inUse = store.transactions.filter((t) => t.categoryId === id).length;
         if (inUse > 0) { showToast(`Categoria em uso por ${inUse} lançamento(s).`); return; }
         const { error } = await SB.deleteCategory(id);
@@ -2511,9 +2911,13 @@ window.CareWebPC = (() => {
       const syncCat = () => {
         wpState.catForm.name = document.getElementById('wpcf-name').value;
         wpState.catForm.description = document.getElementById('wpcf-desc').value;
-        wpState.catForm.isActive = document.getElementById('wpcf-active').checked;
+        const actEl = document.getElementById('wpcf-active');
+        if (actEl && !actEl.disabled) wpState.catForm.isActive = actEl.checked;
       };
-      document.querySelectorAll('[data-wpcf-type]').forEach((b) => b.addEventListener('click', () => { syncCat(); wpState.catForm.type = b.dataset.wpcfType; wpState.catForm.error = ''; render(); }));
+      document.querySelectorAll('[data-wpcf-type]').forEach((b) => b.addEventListener('click', () => {
+        if (wpState.catForm.isSystem) return;
+        syncCat(); wpState.catForm.type = b.dataset.wpcfType; wpState.catForm.error = ''; render();
+      }));
       document.querySelectorAll('[data-wpcf-icon]').forEach((b) => b.addEventListener('click', () => { syncCat(); wpState.catForm.iconKey = b.dataset.wpcfIcon; render(); }));
       document.querySelectorAll('[data-wpcf-color]').forEach((b) => b.addEventListener('click', () => { syncCat(); wpState.catForm.color = b.dataset.wpcfColor; render(); }));
       document.getElementById('wpcf-custom-color').addEventListener('input', (e) => { syncCat(); wpState.catForm.color = e.target.value; render(); });
@@ -2539,11 +2943,11 @@ window.CareWebPC = (() => {
           if (wpState.editCatId) {
             const { data: updated, error } = await SB.updateCategory(wpState.editCatId, {
               name: trimmed,
-              type: wpState.catForm.type,
+              type: wpState.catForm.isSystem ? 'EXPENSE' : wpState.catForm.type,
               iconKey: wpState.catForm.iconKey,
               color: wpState.catForm.color,
               description: wpState.catForm.description.trim(),
-              isActive: wpState.catForm.isActive
+              isActive: wpState.catForm.isSystem ? true : wpState.catForm.isActive
             });
             if (error) { wpState.catForm.saving = false; wpState.catForm.error = error; render(); return; }
             const cat = store.categories.find((c) => c.id === wpState.editCatId);

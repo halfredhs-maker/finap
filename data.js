@@ -382,34 +382,181 @@ window.CareData = (() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
   }
 
-  // Exact calculation engine (Section 5)
-  function computeMonthSummary(transactions, ym) {
-    const monthTxs = transactions.filter((t) => t.year === ym.year && t.month === ym.month);
+  // --- Unified Financial & Credit Engine (V1.1) ---
+  function ymIndex(y, m) {
+    return Number(y) * 12 + (Number(m) - 1);
+  }
+
+  function isCreditPaymentCategory(cat) {
+    return Boolean(cat && (cat.systemCode === 'CREDIT_PAYMENT' || (cat.isSystem && cat.systemCode)));
+  }
+
+  function getCreditPaymentCategory(categories) {
+    return (categories || []).find((c) => c.systemCode === 'CREDIT_PAYMENT') || null;
+  }
+
+  function formatInstallmentTag(tx) {
+    if (!tx || !tx.installmentNumber || !tx.totalInstallments || tx.totalInstallments <= 1) return '';
+    return `Parcela ${String(tx.installmentNumber).padStart(2, '0')}/${String(tx.totalInstallments).padStart(2, '0')}`;
+  }
+
+  function computeFinancialSnapshot(transactions, categories, ym) {
+    const txs = transactions || [];
+    const creditCat = getCreditPaymentCategory(categories);
+    const creditCatId = creditCat ? creditCat.id : null;
+    const targetIdx = ymIndex(ym.year, ym.month);
+
+    let creditPrevCredits = 0;
+    let creditPrevPaid = 0;
+    let creditMonthNew = 0;
+    let creditMonthPaid = 0;
+    let creditFutureInstallments = 0;
+
+    const monthTxs = [];
+
+    for (const t of txs) {
+      const idx = ymIndex(t.year, t.month);
+      const isCreditTx = Boolean(t.isCredit);
+      const isCreditPayTx = Boolean(creditCatId && t.categoryId === creditCatId && !isCreditTx && !t.isPending);
+
+      if (isCreditTx) {
+        if (idx < targetIdx) creditPrevCredits += t.amountCents;
+        else if (idx === targetIdx) creditMonthNew += t.amountCents;
+        else creditFutureInstallments += t.amountCents;
+      } else if (isCreditPayTx) {
+        if (idx < targetIdx) creditPrevPaid += t.amountCents;
+        else if (idx === targetIdx) creditMonthPaid += t.amountCents;
+      }
+
+      if (idx === targetIdx) {
+        monthTxs.push(t);
+      }
+    }
+
+    const creditPreviousBalance = Math.max(0, creditPrevCredits - creditPrevPaid);
+    const creditDebt = Math.max(0, (creditPrevCredits + creditMonthNew) - (creditPrevPaid + creditMonthPaid));
+    const creditTotalCommitments = creditDebt + creditFutureInstallments;
+
     const realizedIncome = monthTxs
       .filter((t) => t.type === 'INCOME' && !t.isPending)
       .reduce((s, t) => s + t.amountCents, 0);
+
+    // Cash outflow of the month: realized non-credit expenses (includes confirmed CREDIT_PAYMENT)
     const realizedExpense = monthTxs
-      .filter((t) => t.type === 'EXPENSE' && !t.isPending)
+      .filter((t) => t.type === 'EXPENSE' && !t.isPending && !t.isCredit)
       .reduce((s, t) => s + t.amountCents, 0);
+
     const balance = realizedIncome - realizedExpense;
+
     const pendingReceivable = monthTxs
       .filter((t) => t.type === 'INCOME' && t.isPending)
       .reduce((s, t) => s + t.amountCents, 0);
-    const pendingPayable = monthTxs
-      .filter((t) => t.type === 'EXPENSE' && t.isPending)
+
+    const normalPendingPayable = monthTxs
+      .filter((t) => t.type === 'EXPENSE' && t.isPending && !t.isCredit && t.categoryId !== creditCatId)
       .reduce((s, t) => s + t.amountCents, 0);
+
+    // A pagar = normal pending expenses of the month + accumulated credit debt up to selected month
+    const pendingPayable = normalPendingPayable + creditDebt;
     const projectedBalance = balance + pendingReceivable - pendingPayable;
     const savingsPercent = realizedIncome > 0 ? Math.round((balance / realizedIncome) * 100) : 0;
+
+    // Consumption by original category (realized normal expenses + credit purchases of the month; excludes CREDIT_PAYMENT)
+    const consumptionByCat = new Map();
+    for (const t of monthTxs) {
+      if (t.type !== 'EXPENSE' || t.isPending) continue;
+      if (creditCatId && t.categoryId === creditCatId) continue;
+      const cur = consumptionByCat.get(t.categoryId) || { paidCents: 0, creditCents: 0, totalCents: 0 };
+      if (t.isCredit) cur.creditCents += t.amountCents;
+      else cur.paidCents += t.amountCents;
+      cur.totalCents += t.amountCents;
+      consumptionByCat.set(t.categoryId, cur);
+    }
+
+    let totalConsumption = 0;
+    let totalMonthPaidNormal = 0;
+    consumptionByCat.forEach((v) => {
+      totalConsumption += v.totalCents;
+      totalMonthPaidNormal += v.paidCents;
+    });
+
     return {
       monthTxs,
+      creditCatId,
       realizedIncome,
       realizedExpense,
       balance,
       pendingReceivable,
+      normalPendingPayable,
       pendingPayable,
       projectedBalance,
-      savingsPercent
+      savingsPercent,
+      creditPreviousBalance,
+      creditMonthNew,
+      creditMonthPaid,
+      creditDebt,
+      creditFutureInstallments,
+      creditTotalCommitments,
+      consumptionByCat,
+      totalConsumption,
+      totalMonthPaidNormal
     };
+  }
+
+  function computeMonthSummary(transactions, ym, categories = []) {
+    return computeFinancialSnapshot(transactions, categories, ym);
+  }
+
+  function computeCreditStatement(transactions, categories, upToYm, monthsCount = 6) {
+    const rows = [];
+    for (let offset = -(monthsCount - 1); offset <= 0; offset++) {
+      const ym = shiftMonth(upToYm, offset);
+      const snap = computeFinancialSnapshot(transactions, categories, ym);
+      rows.push({
+        ym,
+        prevDebt: snap.creditPreviousBalance,
+        newCredit: snap.creditMonthNew,
+        paid: snap.creditMonthPaid,
+        endDebt: snap.creditDebt
+      });
+    }
+    return rows;
+  }
+
+  function computeFutureInstallmentsByMonth(transactions, ym) {
+    const targetIdx = ymIndex(ym.year, ym.month);
+    const map = new Map();
+    for (const t of transactions || []) {
+      if (!t.isCredit) continue;
+      const idx = ymIndex(t.year, t.month);
+      if (idx <= targetIdx) continue;
+      const key = `${t.year}-${String(t.month).padStart(2, '0')}`;
+      if (!map.has(key)) {
+        map.set(key, { key, ym: { year: t.year, month: t.month }, totalCents: 0, items: [] });
+      }
+      const g = map.get(key);
+      g.totalCents += t.amountCents;
+      g.items.push(t);
+    }
+    return Array.from(map.values()).sort((a, b) => ymIndex(a.ym.year, a.ym.month) - ymIndex(b.ym.year, b.ym.month));
+  }
+
+  function isFutureCredit(tx, refYm) {
+    if (!tx || !tx.isCredit) return false;
+    const ref = refYm || { year: new Date().getFullYear(), month: new Date().getMonth() + 1 };
+    return ymIndex(tx.year, tx.month) > ymIndex(ref.year, ref.month);
+  }
+
+  function generateUuid() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return window.crypto.randomUUID();
+    }
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
 
   return {
@@ -417,6 +564,7 @@ window.CareData = (() => {
     hashSecret,
     verifySecret,
     generateSixDigitCode,
+    generateUuid,
     MONTHS,
     MONTHS_SHORT,
     ICONS,
@@ -429,9 +577,17 @@ window.CareData = (() => {
     formatGroupHeader,
     initialsFor,
     shiftMonth,
+    ymIndex,
+    isCreditPaymentCategory,
+    getCreditPaymentCategory,
+    formatInstallmentTag,
+    isFutureCredit,
     buildDefaultStore,
     loadStore,
     saveStore,
-    computeMonthSummary
+    computeFinancialSnapshot,
+    computeMonthSummary,
+    computeCreditStatement,
+    computeFutureInstallmentsByMonth
   };
 })();
